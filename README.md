@@ -10,6 +10,18 @@
 ![Platform](https://img.shields.io/badge/Platform-PS4-006FCD?style=flat-square)
 ![Languages](https://img.shields.io/badge/Languages-EN%20%7C%20ES%20%7C%20PT--BR-00BCD4?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--2.0-22AA77?style=flat-square)
+## 🛠️ Tech Stack / Tecnologías utilizadas
+
+![C++](https://img.shields.io/badge/C++-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)
+![SDL2](https://img.shields.io/badge/SDL2-1572B6?style=for-the-badge)
+![OpenOrbis](https://img.shields.io/badge/OpenOrbis-SDK-0088FF?style=for-the-badge)
+![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![PHP](https://img.shields.io/badge/PHP-777BB4?style=for-the-badge&logo=php&logoColor=white)
+![WordPress](https://img.shields.io/badge/WordPress-21759B?style=for-the-badge&logo=wordpress&logoColor=white)
+![REST API](https://img.shields.io/badge/REST_API-009688?style=for-the-badge)
+![JSON](https://img.shields.io/badge/JSON-000000?style=for-the-badge&logo=json&logoColor=white)
+![Bash](https://img.shields.io/badge/Bash-4EAA25?style=for-the-badge&logo=gnubash&logoColor=white)
+![GNU Make](https://img.shields.io/badge/GNU_Make-555555?style=for-the-badge)
 
 [**Download latest release / Descargar última versión**](../../releases/latest) · [Official website / Web oficial](https://www.psxploits.com)
 
