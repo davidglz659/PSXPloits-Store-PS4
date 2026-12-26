@@ -10,6 +10,7 @@
 ![Platform](https://img.shields.io/badge/Platform-PS4-006FCD?style=flat-square)
 ![Languages](https://img.shields.io/badge/Languages-EN%20%7C%20ES%20%7C%20PT--BR-00BCD4?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--2.0-22AA77?style=flat-square)
+[![Downloads](https://img.shields.io/github/downloads/davidglz659/PSXPloits-Store-PS4/total?style=flat-square&label=Downloads&color=brightgreen)](https://github.com/davidglz659/PSXPloits-Store-PS4/releases)
 ## 🛠️ Tech Stack / Tecnologías utilizadas
 
 ![C++](https://img.shields.io/badge/C++-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)
