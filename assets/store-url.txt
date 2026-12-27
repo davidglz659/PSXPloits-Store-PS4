@@ -1,1 +1,1 @@
-https://psxploits.com/wp-json/psxploits-store/v1/catalog
+https://www.psxploits.com/wp-json/psxploits-store/v1/catalog

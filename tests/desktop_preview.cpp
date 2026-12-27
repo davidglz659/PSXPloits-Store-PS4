@@ -11,13 +11,13 @@ int main(int argc,char** argv){
     SDL_RenderSetLogicalSize(r,1920,1080);
     {
         store::UI ui(r,"assets/font.bmp");store::View v;store::Frame f;f.items=store::demo();f.status="Demo catalog";
-        std::map<std::string,std::string> images;
+        store::ImageMap images;
         if(argc>1){
             store::View test;
             assert(test.input(store::Right,f.items,false)==store::None && test.selected==1);
             test.input(store::Select,f.items,false);
             assert(test.screen==store::Detail && test.detail.name=="RetroArch");
-            assert(test.input(store::Select,f.items,false)==store::None && !test.confirm);
+            assert(test.input(store::Select,f.items,false)==store::None && test.dialog==store::NoDialog);
             test.input(store::Back,f.items,false);assert(test.screen==store::Home);
             test.input(store::NextTab,f.items,false);assert(test.screen==store::Categories);
             test.input(store::Right,f.items,false);test.input(store::Select,f.items,false);

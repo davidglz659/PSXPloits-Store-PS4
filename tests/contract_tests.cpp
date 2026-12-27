@@ -351,6 +351,25 @@ void test_package_verification() {
     error.clear();
     expect(!fpkgi::verify_package_file(path, sizeof(payload), std::string(), result, error),
            "non-PKG magic is rejected even without a SHA-256");
+    std::string content_id;
+    expect(!fpkgi::read_package_content_id(path,"ABCD00001",content_id,error),
+           "truncated PKG header rejected");
+    std::string header(0x64,'\0');
+    header.replace(0,4,"\x7f" "CNT",4);
+    const std::string expected="IV0000-ABCD00001_00-PSXPLOITSSTORE01";
+    header.replace(0x40,36,expected);
+    std::ofstream header_file(path,std::ios::binary|std::ios::trunc);
+    header_file.write(header.data(),header.size());header_file.close();
+    expect(fpkgi::read_package_content_id(path,"ABCD00001",content_id,error)&&content_id==expected,
+           "read back the verified package's content ID");
+    expect(!fpkgi::read_package_content_id(path,"ABCD00002",content_id,error),
+           "content ID from a different title is rejected");
+    expect(truncate(path,55443456)==0,"create sparse sample with reported byte length");
+    expect(fpkgi::verify_package_file(path,55443456,"",result,error)&&result.actual_size==55443456,
+           "measure logical size on disk and rewind before reading PKG magic");
+    expect(!fpkgi::verify_package_file(path,108352,"",result,error),"reject wrong catalog size");
+    expect(truncate(path,108352)==0&&!fpkgi::verify_package_file(path,55443456,"",result,error),
+           "reject a genuinely incomplete 108352 byte package");
     std::remove(path);
 }
 

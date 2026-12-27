@@ -2,11 +2,12 @@
 /**
  * Plugin Name: PSXPloits Store Catalog
  * Description: Gestiona el catálogo y las redes de la aplicación homebrew PSXPloits Store.
- * Version: 1.2.0
+ * Version: 1.4.0
  * License: GPL-2.0-or-later
  */
 if (!defined('ABSPATH')) exit;
 const PSXP_OPTION = 'psxp_store_catalog_v1';
+require_once __DIR__.'/covers.php';
 function psxp_store_get() {
     $defaults=array('items'=>array(),'youtube'=>'','telegram'=>'','website'=>'https://www.psxploits.com');
     $data=get_option(PSXP_OPTION,$defaults);
@@ -228,6 +229,152 @@ function psxp_stats_admin($data){
     if(!$rows)echo '<tr><td colspan="4">Todavía no hay eventos registrados.</td></tr>';
     echo '</tbody></table><p>Los identificadores aleatorios de evento se conservan 30 días para evitar duplicados. Los totales son acumulados; el límite temporal por IP se guarda como hash efímero. El plugin no recoge nombres, correos ni identificadores permanentes de consola.</p>';
 }
+// Import and export only catalog entries. The REST contract, statistics,
+// social configuration and Store self-update entry remain unchanged.
+function psxp_import_validate_item($row){
+    if(!is_array($row))return 'La ficha no es un objeto.';
+    foreach(array('pkg_url','title_id','version','size','sha256','name','category') as $key){
+        if(!isset($row[$key])||(!is_string($row[$key])&& !($key==='size'&&is_int($row[$key]))))
+            return 'Falta un campo obligatorio o tiene un tipo incorrecto: '.$key.'.';
+    }
+    $item=array();
+    $item['pkg_url']=psxp_store_https($row['pkg_url']);
+    $item['title_id']=strtoupper(trim($row['title_id']));
+    $item['version']=trim($row['version']);
+    $item['size']=trim((string)$row['size']);
+    $item['sha256']=strtolower(trim($row['sha256']));
+    $item['category']=$row['category'];
+    if(isset($row['featured'])&&!in_array($row['featured'],array('yes','no'),true))return 'Destacada debe ser yes o no.';
+    $item['featured']=isset($row['featured'])?$row['featured']:'no';
+    if(isset($row['cover_url'])&&!is_string($row['cover_url']))return 'La portada no es una URL de texto.';
+    $cover=isset($row['cover_url'])?trim($row['cover_url']):'';
+    $item['cover_url']=$cover===''?null:psxp_store_https($cover);
+    if(!$item['pkg_url']||$item['cover_url']===false||
+        !preg_match('/^[A-Z]{4}[0-9]{5}$/D',$item['title_id'])||
+        !preg_match('/^(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]{1,16}$/D',$item['version'])||
+        !preg_match('/^[1-9][0-9]{0,19}$/D',$item['size'])||
+        (strlen($item['size'])===20&&strcmp($item['size'],'18446744073709551615')>0)||
+        !preg_match('/^[a-f0-9]{64}$/D',$item['sha256'])||
+        !in_array($item['category'],array('utilities','emulators','multimedia','ports','network','pkg_stores'),true))
+        return 'URL, Title ID, versión, tamaño, SHA-256 o categoría incorrectos.';
+    foreach(array('name'=>96,'developer'=>96,'description_en'=>640,'description_es'=>640,'description_pt'=>640,'min_fw'=>16,'release'=>32) as $key=>$limit){
+        if(isset($row[$key])&&!is_string($row[$key]))return 'Campo de texto inválido: '.$key.'.';
+        $str=psxp_store_text(isset($row[$key])?$row[$key]:'',$limit);
+        if($str===false||($key==='name'&&$str===''))return 'Texto demasiado largo o nombre vacío: '.$key.'.';
+        $item[$key]=$str===''?null:$str;
+    }
+    return $item;
+}
+function psxp_import_decode($json){
+    if(!is_string($json)||strlen($json)>1900000)return new WP_Error('psxp_import_size','El archivo supera el límite de 1,9 MB.');
+    if(substr($json,0,3)==="\xef\xbb\xbf")$json=substr($json,3);
+    $doc=json_decode($json,true,32,JSON_BIGINT_AS_STRING);
+    if(json_last_error()!==JSON_ERROR_NONE||!is_array($doc))return new WP_Error('psxp_import_json','JSON inválido.');
+    if(isset($doc['DATA'])&&is_array($doc['DATA'])){
+        $rows=array();
+        foreach($doc['DATA'] as $url=>$row){
+            if(is_array($row))$row['pkg_url']=(string)$url;
+            $rows[]=$row;
+        }
+    }elseif(isset($doc['schema'],$doc['items'])&&$doc['schema']==='psxploits-store-import-v1'&&is_array($doc['items'])){
+        $rows=$doc['items'];
+    }else return new WP_Error('psxp_import_format','Formato no reconocido. Utiliza el JSON de importación PSXPloits Store o un catálogo DATA.');
+    if(count($rows)>4096)return new WP_Error('psxp_import_count','El archivo supera el límite de 4096 fichas.');
+    return $rows;
+}
+function psxp_import_plan($rows,$data){
+    $titles=array();$urls=array();$new=array();$report=array();$skipped=0;$invalid=0;
+    foreach($data['items'] as $existing){
+        if(isset($existing['title_id']))$titles[$existing['title_id']]=true;
+        if(isset($existing['pkg_url']))$urls[$existing['pkg_url']]=true;
+    }
+    $i=0;
+    foreach($rows as $row){
+        ++$i;
+        $item=psxp_import_validate_item($row);
+        $label='Ficha '.$i;
+        if(is_array($row)&&isset($row['name'])&&is_string($row['name']))$label.=' — '.substr(sanitize_text_field($row['name']),0,96);
+        if(is_string($item)){++$invalid;$report[]=array($label,'Inválida',$item);continue;}
+        if($item['title_id']==='PSXP00001'){++$skipped;$report[]=array($label,'Omitida','La actualización de la Store se gestiona por separado.');continue;}
+        if(isset($titles[$item['title_id']])||isset($urls[$item['pkg_url']])){++$skipped;$report[]=array($label,'Omitida','Ya existe ese Title ID o esa URL. No se sobrescribe.');continue;}
+        if(count($data['items'])+count($new)>=4096){++$invalid;$report[]=array($label,'Inválida','Límite del catálogo alcanzado.');continue;}
+        $titles[$item['title_id']]=true;$urls[$item['pkg_url']]=true;$new[]=$item;
+        $report[]=array($label,'Nueva','Lista para añadir.');
+    }
+    return array('new'=>$new,'skipped'=>$skipped,'invalid'=>$invalid,'report'=>$report);
+}
+function psxp_import_admin_post(){
+    if(!current_user_can('manage_options'))wp_die('Permiso insuficiente','',array('response'=>403));
+    check_admin_referer('psxp_store_import');
+    $mode=psxp_store_post('import_mode');
+    $file=isset($_FILES['catalog_json'])?$_FILES['catalog_json']:null;
+    $notice='';$result=null;
+    $is_commit=$mode==='apply';
+    if(!in_array($mode,array('preview','apply'),true))$notice='Operación no válida.';
+    elseif($is_commit&&psxp_store_post('authorized')!=='yes')$notice='Confirma que tienes permiso para distribuir todos los PKG y sus portadas.';
+    elseif(!is_array($file)||!isset($file['error'],$file['tmp_name'],$file['size'])||$file['error']!==UPLOAD_ERR_OK||
+        !is_string($file['tmp_name'])||!is_int($file['size'])||$file['size']<1||$file['size']>1900000||!is_uploaded_file($file['tmp_name']))$notice='Selecciona un JSON válido de hasta 1,9 MB.';
+    else{
+        $json=file_get_contents($file['tmp_name'],false,null,0,1900001);
+        $rows=psxp_import_decode($json);
+        if(is_wp_error($rows))$notice=$rows->get_error_message();
+        else{
+            $data=psxp_store_get();
+            $result=psxp_import_plan($rows,$data);
+            $count=count($result['new']);
+            $notice=($is_commit?'Importación':'Vista previa').': '.$count.' nuevas, '.$result['skipped'].' omitidas, '.$result['invalid'].' inválidas.';
+            if($is_commit&&$count){
+                foreach($result['new'] as $new)$data['items'][wp_generate_uuid4()]=$new;
+                $encoded=wp_json_encode($data);
+                if(!$encoded||strlen($encoded)>1900000)$notice='No se ha importado nada: el catálogo resultante supera el tamaño permitido.';
+                elseif(!update_option(PSXP_OPTION,$data,false))$notice='No se pudo guardar el catálogo. Comprueba el estado antes de reintentar.';
+                else $notice='Importadas '.$count.' aplicaciones. Omitidas: '.$result['skipped'].'. Inválidas: '.$result['invalid'].'.';
+            }
+        }
+    }
+    // Only keep the bounded, plain-text report for the requesting admin.
+    if($result){
+        set_transient('psxp_import_report_'.get_current_user_id(),array(
+            'rows'=>array_slice($result['report'],0,300),'total'=>count($result['report'])),300);
+    }else delete_transient('psxp_import_report_'.get_current_user_id());
+    set_transient('psxp_notice_'.get_current_user_id(),$notice,60);
+    wp_safe_redirect(admin_url('admin.php?page=psxp-store'));exit;
+}
+add_action('admin_post_psxp_store_import','psxp_import_admin_post');
+function psxp_import_export(){
+    if(!current_user_can('manage_options'))wp_die('Permiso insuficiente','',array('response'=>403));
+    check_admin_referer('psxp_store_export');
+    $rows=array();
+    foreach(psxp_store_get()['items'] as $item)if(isset($item['title_id'])&&$item['title_id']!=='PSXP00001')$rows[]=$item;
+    $json=wp_json_encode(array('schema'=>'psxploits-store-import-v1','items'=>$rows),JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    if(!$json)wp_die('No se pudo exportar el catálogo.');
+    nocache_headers();
+    header('Content-Type: application/json; charset=utf-8');
+    header('Content-Disposition: attachment; filename="psxploits-catalogo-'.gmdate('Y-m-d').'.json"');
+    echo $json;exit;
+}
+add_action('admin_post_psxp_store_export','psxp_import_export');
+function psxp_import_admin(){
+    echo '<hr><h2>Importar / exportar aplicaciones</h2>';
+    echo '<p>Sube un catálogo JSON. Se añadirán únicamente las aplicaciones nuevas; nunca se sobrescriben fichas existentes, redes sociales, estadísticas ni actualizaciones de la Store. Las fichas inválidas se omiten. Las URL y el SHA-256 se validan en formato; no se descargan ni se ejecutan los PKG desde WordPress.</p>';
+    echo '<form method="post" enctype="multipart/form-data" action="'.esc_url(admin_url('admin-post.php')).'">';
+    echo '<input type="hidden" name="action" value="psxp_store_import">';
+    wp_nonce_field('psxp_store_import');
+    echo '<p><label for="psxp-catalog-json"><strong>Archivo JSON</strong></label> <input type="file" id="psxp-catalog-json" name="catalog_json" accept=".json,application/json" required></p>';
+    echo '<p><label><input type="checkbox" name="authorized" value="yes"> Tengo permiso para distribuir los paquetes y sus portadas.</label></p>';
+    echo '<p><button class="button" type="submit" name="import_mode" value="preview">Previsualizar sin guardar</button> <button class="button button-primary" type="submit" name="import_mode" value="apply">Importar aplicaciones nuevas</button></p></form>';
+    echo '<p>Si haces una vista previa, vuelve a seleccionar el archivo antes de importarlo.</p>';
+    $export=wp_nonce_url(admin_url('admin-post.php?action=psxp_store_export'),'psxp_store_export');
+    echo '<p><a class="button" href="'.esc_url($export).'">Exportar catálogo JSON</a></p>';
+    $report=get_transient('psxp_import_report_'.get_current_user_id());delete_transient('psxp_import_report_'.get_current_user_id());
+    if(is_array($report)&&isset($report['rows'])){
+        echo '<h3>Resultado de la revisión</h3><table class="widefat striped"><thead><tr><th>Ficha</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>';
+        foreach($report['rows'] as $row)echo '<tr><td>'.esc_html($row[0]).'</td><td>'.esc_html($row[1]).'</td><td>'.esc_html($row[2]).'</td></tr>';
+        echo '</tbody></table>';
+        if($report['total']>count($report['rows']))echo '<p>Se muestran las primeras 300 fichas del informe.</p>';
+    }
+}
+
 function psxp_store_admin(){
     if(!current_user_can('manage_options')) return;
     $data=psxp_store_get();$notice=get_transient('psxp_notice_'.get_current_user_id());delete_transient('psxp_notice_'.get_current_user_id());
@@ -251,6 +398,8 @@ function psxp_store_admin(){
     psxp_store_field('self_sha256','SHA-256',$fields,true);
     echo '<tr><th>Confirmación</th><td><label><input type="checkbox" name="authorized" value="yes" required> Es mi PKG oficial de PSXPloits Store, listo y probado.</label></td></tr></table>';
     submit_button('Publicar actualización');echo '</form>';
+    psxp_import_admin();
+    psxp_covers_admin($data);
     psxp_stats_admin($data);
     echo '<hr><h2>Aplicaciones ('.count($data['items']).')</h2><table class="widefat striped"><thead><tr><th>Nombre</th><th>Categoría</th><th>Versión</th><th>Acciones</th></tr></thead><tbody>';
     foreach($data['items'] as $id=>$a){
