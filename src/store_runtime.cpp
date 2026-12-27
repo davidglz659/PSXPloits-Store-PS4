@@ -51,21 +51,6 @@ ItemStatus item_status(const fpkgi::CatalogItem& a,const InstalledMap& m){
     if(i.updating)return Updating;
     return compare_versions(a.version,i.version)==1?UpdateAvailable:InstalledApp;
 }
-std::vector<fpkgi::CatalogItem> my_apps(const std::vector<fpkgi::CatalogItem>& v,const InstalledMap& m){
-    std::vector<fpkgi::CatalogItem> result;
-    std::map<std::string,size_t> positions;
-    for(const auto& a:v){
-        auto status=item_status(a,m);
-        if(status!=InstalledApp&&status!=UpdateAvailable&&status!=Updating)continue;
-        auto found=positions.find(a.title_id);
-        if(found==positions.end()){positions[a.title_id]=result.size();result.push_back(a);}
-        else if(compare_versions(a.version,result[found->second].version)==1)result[found->second]=a;
-    }
-    std::stable_sort(result.begin(),result.end(),[&](const fpkgi::CatalogItem& a,const fpkgi::CatalogItem& b){
-        return item_status(a,m)==UpdateAvailable&&item_status(b,m)!=UpdateAvailable;
-    });
-    return result;
-}
 fpkgi::CatalogItem latest_store_update(const std::vector<fpkgi::CatalogItem>& v){
     fpkgi::CatalogItem best;
     for(const auto& a:v)if(a.title_id==kStoreTitleId&&!a.pkg_url.empty()&&a.sha256.size()==64&&

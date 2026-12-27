@@ -16,7 +16,8 @@ public:
 
     bool initialize(std::string& error);
     void shutdown();
-    bool get_text(const std::string& url, size_t max_bytes, std::string& output, std::string& error);
+    bool get_text(const std::string& url, size_t max_bytes, std::string& output, std::string& error, bool image=false);
+    bool get_image(const std::string& url,size_t max_bytes,std::string& output,std::string& error){return get_text(url,max_bytes,output,error,true);}
     bool post_json(const std::string& url,const std::string& body,int32_t& status,std::string& error);
     bool download(const std::string& url, const char* destination, uint64_t expected_size,
                   ProgressCallback callback, void* user, uint64_t& downloaded_bytes,

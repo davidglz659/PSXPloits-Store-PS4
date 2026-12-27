@@ -594,17 +594,19 @@ bool load_text_file(const char* path, size_t max_bytes, std::string& content, st
     struct stat info = {};
     const int stat_result = fstat(fd, &info);
 #endif
-    if (stat_result != 0 || info.st_size < 0 || !S_ISREG(info.st_mode)) {
+    if (stat_result != 0 || !S_ISREG(info.st_mode)) {
         close(fd);
         error = std::string("not a regular file: ") + path;
         return false;
     }
-    if (static_cast<uint64_t>(info.st_size) > static_cast<uint64_t>(max_bytes)) {
+#ifndef ORBIS
+    if (info.st_size < 0 || static_cast<uint64_t>(info.st_size) > static_cast<uint64_t>(max_bytes)) {
         close(fd);
         error = std::string("file exceeds size limit: ") + path;
         return false;
     }
 
+#endif
     // Read through the descriptor instead of mixing native PS4 stat and
     // stdio. Some packaged files fail the stdio length/EOF checks on PS4.
     char chunk[8192];

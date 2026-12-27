@@ -1,4 +1,8 @@
+#include "file_length.hpp"
+#include "network_module.hpp"
 #include "http_client.hpp"
+#include "turbodl_download.hpp"
+#include <algorithm>
 #include "catalog.hpp"
 #include "pem_bundle.hpp"
 #include "embedded_ca_bundle.hpp"
@@ -23,6 +27,8 @@
 #include <unistd.h>
 extern "C" {
 // OpenOrbis v0.5.4 exports these symbols but its public headers omit their parameters.
+int32_t psxpHttpSetResponseHeaderMaxSize(int32_t id, size_t bytes)
+    __asm__("sceHttpSetResponseHeaderMaxSize");
 int32_t fpkgiHttpSetAutoRedirect(int32_t id, int32_t enabled)
     __asm__("sceHttpSetAutoRedirect");
 int32_t fpkgiHttpSetRecvTimeOut(int32_t id, uint32_t microseconds)
@@ -41,7 +47,11 @@ const char* kHbStoreUserAgent =
 const char kHbStorePrefix[] = "https://api.pkg-zone.com/";
 const size_t kNetPoolSize = 64 * 1024;
 const size_t kSslPoolSize = 1024 * 1024;
-const size_t kHttpPoolSize = 512 * 1024;
+const size_t kHttpPoolSize = 3 * 1024 * 1024;
+// GitHub/CDN redirects may exceed the native default header budget.
+const size_t kResponseHeaderLimit = 64 * 1024;
+const size_t kResponseHeaderRetryLimit = 128 * 1024;
+const uint32_t kHeaderTooLarge = 0x80431073U;
 const int kMaxRedirects = 6;
 const uint32_t kConnectTimeoutUs = 10 * 1000 * 1000;
 const uint32_t kIoTimeoutUs = 30 * 1000 * 1000;
@@ -129,7 +139,7 @@ std::string lower_ascii(std::string value) {
 }
 
 bool header_value(const char* headers, size_t header_size, const char* name, std::string& value) {
-    if (!headers || !header_size) return false;
+    if (!headers || !header_size || header_size > kResponseHeaderRetryLimit) return false;
     const std::string block(headers, header_size);
     std::istringstream stream(block);
     std::string line;
@@ -155,13 +165,16 @@ const char* user_agent_for_url(const std::string& url) {
 }
 
 bool open_get(int http_context, const std::string& url, RequestHandles& handles,
-              int32_t& status, std::string& redirect, std::string& error, uint64_t offset=0, const std::string* body=nullptr) {
+              int32_t& status, std::string& redirect, std::string& error, uint64_t offset=0, const std::string* body=nullptr,bool image=false,size_t header_limit=kResponseHeaderLimit,int32_t* send_code=nullptr,uint64_t limit=0) {
     handles.tmpl = sceHttpCreateTemplate(http_context, user_agent_for_url(url),
                                          ORBIS_HTTP_VERSION_1_1, 1);
     if (handles.tmpl < 0) {
         error = native_error("sceHttpCreateTemplate", handles.tmpl);
         return false;
     }
+    // Set on the template before creating its children; older SDK headers
+    // declare this symbol without arguments, hence the ABI alias above.
+    const int header_policy=psxpHttpSetResponseHeaderMaxSize(handles.tmpl,header_limit);
     handles.conn = sceHttpCreateConnectionWithURL(handles.tmpl, url.c_str(), true);
     if (handles.conn < 0) {
         error = native_error("sceHttpCreateConnectionWithURL", handles.conn);
@@ -175,40 +188,56 @@ bool open_get(int http_context, const std::string& url, RequestHandles& handles,
         return false;
     }
 
+    // Also apply on the individual request. This covers firmware where
+    // options set on the template do not propagate to a request.
+    const int request_policy=psxpHttpSetResponseHeaderMaxSize(handles.req,header_limit);
+    if(header_policy<0&&request_policy<0){
+        // Preserve compatibility with requests whose headers already fit.
+        const auto warning=native_error("set response header size",request_policy);
+        std::fprintf(stderr,"%s\n",warning.c_str());
+    }
     int policy_result = fpkgiHttpSetAutoRedirect(handles.req, 0);
     if (policy_result < 0) {
         error = native_error("disable automatic redirects", policy_result);
         return false;
     }
-    policy_result = sceHttpSetResolveTimeOut(handles.req, body?3000000:kConnectTimeoutUs);
+    const bool quick=body||image||url.find("/wp-json/psxploits-store/v1/stats?")!=std::string::npos;
+    policy_result = sceHttpSetResolveTimeOut(handles.req, quick?5000000:kConnectTimeoutUs);
     if (policy_result < 0) {
         error = native_error("set resolve timeout", policy_result);
         return false;
     }
-    policy_result = sceHttpSetConnectTimeOut(handles.req, body?3000000:kConnectTimeoutUs);
+    policy_result = sceHttpSetConnectTimeOut(handles.req, quick?5000000:kConnectTimeoutUs);
     if (policy_result < 0) {
         error = native_error("set connect timeout", policy_result);
         return false;
     }
-    policy_result = sceHttpSetSendTimeOut(handles.req, body?3000000:kIoTimeoutUs);
+    policy_result = sceHttpSetSendTimeOut(handles.req, quick?5000000:kIoTimeoutUs);
     if (policy_result < 0) {
         error = native_error("set send timeout", policy_result);
         return false;
     }
-    policy_result = fpkgiHttpSetRecvTimeOut(handles.req, body?3000000:kIoTimeoutUs);
+    policy_result = fpkgiHttpSetRecvTimeOut(handles.req, quick?5000000:kIoTimeoutUs);
     if (policy_result < 0) {
         error = native_error("set receive timeout", policy_result);
         return false;
     }
 
-    if(offset){
-        const std::string range="bytes="+std::to_string(offset)+"-";
+    if(image){
+        if(psxpHttpAddHeader(handles.req,"Accept","image/png,image/jpeg;q=0.9,*/*;q=0.1",0)<0||
+           psxpHttpAddHeader(handles.req,"Accept-Encoding","identity",0)<0){error="cannot set image request headers";return false;}
+    }
+    if(offset||limit){
+        const std::string range="bytes="+std::to_string(offset)+"-"+(limit?std::to_string(limit-1):"");
+        if(limit&&psxpHttpAddHeader(handles.req,"Accept-Encoding","identity",0)<0){error="cannot request raw range";return false;}
         if(psxpHttpAddHeader(handles.req,"Range",range.c_str(),0)<0){error="cannot set Range header";return false;}
     }
     if(body&&psxpHttpAddHeader(handles.req,"Content-Type","application/json",0)<0){error="cannot set JSON header";return false;}
     const int send_result = sceHttpSendRequest(handles.req, body?const_cast<char*>(body->data()):nullptr, body?body->size():0);
+    if (send_code)*send_code=send_result;
     if (send_result < 0) {
         error = native_error("sceHttpSendRequest", send_result);
+        if(static_cast<uint32_t>(send_result)==kHeaderTooLarge)error+=" - response header too large";
         return false;
     }
     const int status_result = sceHttpGetStatusCode(handles.req, &status);
@@ -234,18 +263,24 @@ bool open_get(int http_context, const std::string& url, RequestHandles& handles,
 }
 
 bool open_final_get(int http_context, const std::string& initial_url, RequestHandles& handles,
-                    int32_t& status, std::string& final_url, std::string& error,uint64_t offset=0) {
+                    int32_t& status, std::string& final_url, std::string& error,uint64_t offset=0,bool image=false,uint64_t limit=0) {
     if (!validate_http_url(initial_url, error)) return false;
     const bool pin_hb_store_origin = is_hb_store_origin(initial_url);
     std::string url = initial_url;
     for (int redirects = 0; redirects <= kMaxRedirects; ++redirects) {
         std::string location;
-        if (!open_get(http_context, url, handles, status, location, error,offset)) {
+        int32_t send_code=0;
+        if (!open_get(http_context,url,handles,status,location,error,offset,nullptr,image,kResponseHeaderLimit,&send_code,limit)) {
             close_request(handles);
-            return false;
+            // Retry an idempotent GET once with a fresh request and more header space.
+            // No package bytes have been written yet; the Range offset is unchanged.
+            if(static_cast<uint32_t>(send_code)!=kHeaderTooLarge||
+               !open_get(http_context,url,handles,status,location,error,offset,nullptr,image,kResponseHeaderRetryLimit,nullptr,limit)){
+                close_request(handles);return false;
+            }
         }
         if (status < 300 || status >= 400) {
-            final_url = url;
+            error.clear();final_url = url;
             return true;
         }
         close_request(handles);
@@ -271,6 +306,49 @@ std::string status_error(int32_t status) {
     return out.str();
 }
 
+// TurboDL worker transport. Use an independent template/request for every
+// bounded range, retaining the store's trust store, origin and redirect policy.
+turbodl::Result read_chunk(int context,const std::string& url,uint64_t start,uint64_t end,
+                            uint64_t expected,unsigned char* output,CancelCallback cancel,
+                            void* user,std::string& error){
+    struct Scope {
+        RequestHandles handles;
+        ~Scope(){close_request(handles);}
+    } scope;
+    auto& h=scope.handles;
+    int32_t status=0;
+    std::string target;
+    if(!open_final_get(context,url,h,status,target,error,start,false,end+1))return turbodl::Retry;
+    if(cancel&&cancel(user)){error="download interrupted";return turbodl::Failed;}
+    if(status==200||status==416||status==405)return turbodl::SingleStream;
+    if(status!=206){
+        error=status_error(status);
+        return (status==408||status>=500)?turbodl::Retry:turbodl::Failed;
+    }
+    char* headers=nullptr;size_t length=0;
+    std::string range,encoding;
+    const auto exact="bytes "+std::to_string(start)+"-"+std::to_string(end)+"/"+std::to_string(expected);
+    if(sceHttpGetAllResponseHeaders(h.req,&headers,&length)<0||
+       !header_value(headers,length,"content-range",range)||lower_ascii(range)!=exact||
+       (header_value(headers,length,"content-encoding",encoding)&&lower_ascii(encoding)!="identity")){
+        error="invalid TurboDL range";return turbodl::Failed;
+    }
+    const size_t wanted=size_t(end-start+1);
+    size_t off=0;
+    while(off<wanted){
+        if(cancel&&cancel(user)){error="download interrupted";return turbodl::Failed;}
+        const auto cap=static_cast<uint32_t>(std::min<size_t>(256*1024,wanted-off));
+        int n=sceHttpReadData(h.req,output+off,cap);
+        if(n<=0){error=n<0?native_error("sceHttpReadData",n):"short TurboDL range";return turbodl::Retry;}
+        if(unsigned(n)>cap){error="response too long";return turbodl::Failed;}
+        off+=size_t(n);
+    }
+    unsigned char extra=0;
+    const int more=sceHttpReadData(h.req,&extra,1);
+    if(more!=0){error="invalid TurboDL response length";return more<0?turbodl::Retry:turbodl::Failed;}
+    return turbodl::Complete;
+}
+
 } // namespace
 
 HttpClient::HttpClient()
@@ -279,7 +357,7 @@ HttpClient::~HttpClient() { shutdown(); }
 
 bool HttpClient::initialize(std::string& error) {
     if (http_context_ >= 0) return true;
-    int result = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+    int result = load_network_module();
     if (result < 0) {
         error = native_error("load NET module", result);
         return false;
@@ -336,11 +414,11 @@ void HttpClient::shutdown() {
 }
 
 bool HttpClient::get_text(const std::string& url, size_t max_bytes, std::string& output,
-                          std::string& error) {
+                          std::string& error,bool image) {
     RequestHandles handles;
     int32_t status = 0;
     std::string final_url;
-    if (!open_final_get(http_context_, url, handles, status, final_url, error)) return false;
+    if (!open_final_get(http_context_, url, handles, status, final_url, error,0,image)) return false;
     if (status != 200) {
         error = status_error(status);
         close_request(handles);
@@ -398,13 +476,16 @@ bool HttpClient::download(const std::string& url, const char* destination, uint6
     int existing=open(destination,O_RDONLY|O_NOFOLLOW);
     if(existing>=0){
         OrbisKernelStat info={};
-        const bool ok=sceKernelFstat(existing,&info)==0&&S_ISREG(info.st_mode)&&info.st_size>=0;
+        const bool ok=sceKernelFstat(existing,&info)==0&&S_ISREG(info.st_mode)&&fpkgi::file_length(existing,downloaded_bytes);
         close(existing);
-        if(!ok||static_cast<uint64_t>(info.st_size)>expected_size){error="invalid partial file size";return false;}
-        downloaded_bytes=static_cast<uint64_t>(info.st_size);
+        if(!ok||downloaded_bytes>expected_size){error="invalid partial file size";return false;}
     }else if(errno!=ENOENT){error="cannot securely inspect partial file";return false;}
     if(callback)callback(downloaded_bytes,expected_size,user);
     if(downloaded_bytes==expected_size)return true; // Caller still verifies complete SHA-256.
+    auto result=turbodl::run_download(http_context_,url,destination,expected_size,downloaded_bytes,
+                                       callback,cancel,user,read_chunk,error);
+    if(result!=turbodl::SingleStream)return result==turbodl::Complete;
+    if(cancel&&cancel(user)){error="download interrupted";return false;}
     const uint64_t requested=downloaded_bytes;
     if(!open_final_get(http_context_,url,handles,status,final_url,error,requested))return false;
     if(cancel&&cancel(user)){close_request(handles);error="download interrupted";return false;}
@@ -429,7 +510,8 @@ bool HttpClient::download(const std::string& url, const char* destination, uint6
     const int fd=open(destination,flags,0600);
     if(fd<0){error="cannot securely open partial package";close_request(handles);return false;}
     OrbisKernelStat info={};
-    if(sceKernelFstat(fd,&info)!=0||!S_ISREG(info.st_mode)||info.st_size<0||static_cast<uint64_t>(info.st_size)!=downloaded_bytes){
+    uint64_t length_on_disk=0;
+    if(sceKernelFstat(fd,&info)!=0||!S_ISREG(info.st_mode)||!fpkgi::file_length(fd,length_on_disk)||length_on_disk!=downloaded_bytes){
         error="partial changed before resume";close(fd);close_request(handles);return false;
     }
     if(callback)callback(downloaded_bytes,expected_size,user);

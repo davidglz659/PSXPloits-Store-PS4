@@ -3,7 +3,7 @@
 #include <set>
 #include <vector>
 namespace store {
-struct QueueEntry { fpkgi::CatalogItem item; bool paused=false; };
+struct QueueEntry { fpkgi::CatalogItem item; bool paused=false,failed=false; };
 struct HistoryEntry { std::string name,version,result,when; };
 using Counts=std::map<std::string,uint64_t>;
 struct Activity {
@@ -15,6 +15,7 @@ struct Activity {
 };
 const size_t kActivityLimit=1024*1024;
 std::string json_string(const std::string&);
+std::string completed_record(const fpkgi::CatalogItem&);
 std::string serialize_activity(const Activity&);
 bool parse_activity(const std::string&,Activity&);
 void observe_catalog(Activity&,const std::vector<fpkgi::CatalogItem>&);

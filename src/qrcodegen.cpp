@@ -653,7 +653,9 @@ long QrCode::getPenaltyScore() const {
 	}
 	int total = size * size;  // Note that size is odd, so dark/total != 1/2
 	// Compute the smallest integer k >= 0 such that (45-5k)% <= dark/total <= (55+5k)%
-	int k = static_cast<int>((std::abs(dark * 20L - total * 10L) + total - 1) / total) - 1;
+	// Avoid the incomplete long overload of std::abs in some OpenOrbis SDKs.
+	const long balance = dark * 20L - total * 10L;
+	int k = static_cast<int>(((balance < 0 ? -balance : balance) + total - 1) / total) - 1;
 	assert(0 <= k && k <= 9);
 	result += k * PENALTY_N4;
 	assert(0 <= result && result <= 2568888L);  // Non-tight upper bound based on default values of PENALTY_N1, ..., N4

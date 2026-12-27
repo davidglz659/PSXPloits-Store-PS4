@@ -45,11 +45,13 @@ std::string json_string(const std::string& s){
     }
     return r+"\"";
 }
+// Stored separately from the account of the live queue, for backward compatibility.
+std::string completed_record(const fpkgi::CatalogItem& item){return catalog_line(item);}
 std::string serialize_activity(const Activity& a){
     std::string s="PSXP-ACTIVITY-1\n";s+=a.baseline?"B\t1\n":"B\t0\n";s+=a.unread?"U\t1\n":"U\t0\n";
     for(const auto& id:a.seen)s+="S\t"+id+"\n";
     for(const auto& id:a.news)s+="N\t"+id+"\n";
-    for(const auto& q:a.queue)s+=std::string(q.paused?"P\t":"Q\t")+catalog_line(q.item)+"\n";
+    for(const auto& q:a.queue)s+=std::string(q.failed?"F\t":q.paused?"P\t":"Q\t")+catalog_line(q.item)+"\n";
     for(const auto& h:a.history)s+="H\t{\"name\":"+json_string(h.name)+",\"version\":"+json_string(h.version)+",\"result\":"+json_string(h.result)+",\"when\":"+json_string(h.when)+"}\n";
     for(const auto& ev:a.events)s+="E\t"+ev+"\n";
     return s;
@@ -68,11 +70,11 @@ bool parse_activity(const std::string& s,Activity& out){
             case 'U':if(v!="0"&&v!="1")return false;a.unread=v=="1";break;
             case 'S':if(!title(v)||a.seen.size()>=4096)return false;a.seen.insert(v);break;
             case 'N':if(!title(v)||a.news.size()>=128)return false;a.news.insert(v);break;
-            case 'P':case 'Q':{
+            case 'F':case 'P':case 'Q':{
                 if(a.queue.size()>=33)return false;
                 Socials socials;std::string e;std::vector<fpkgi::CatalogItem> parsed;
                 if(!parse(v,parsed,socials,e)||parsed.size()!=1||!titles.insert(parsed[0].title_id).second)return false;
-                QueueEntry q;q.item=parsed[0];q.paused=line[0]=='P';a.queue.push_back(q);break;
+                QueueEntry q;q.item=parsed[0];q.paused=line[0]!='Q';q.failed=line[0]=='F';a.queue.push_back(q);break;
             }
             case 'H':{
                 if(a.history.size()>=100)return false;
@@ -129,13 +131,15 @@ bool parse_counts(const std::string& s,Counts& out){
 static uint64_t count(const Counts& c,const std::string& id){auto it=c.find(id);return it==c.end()?0:it->second;}
 std::vector<fpkgi::CatalogItem> popular_apps(const std::vector<fpkgi::CatalogItem>& items,const Counts& c){
     std::vector<fpkgi::CatalogItem> out;std::map<std::string,size_t> indexes;
-    for(const auto& a:items)if(count(c,a.title_id)>0&&a.title_id!=kStoreTitleId){
+    for(const auto& a:items)if(!a.pkg_url.empty()&&count(c,a.title_id)>0&&a.title_id!=kStoreTitleId){
         auto it=indexes.find(a.title_id);
         if(it==indexes.end()){indexes[a.title_id]=out.size();out.push_back(a);}
         else if(compare_versions(a.version,out[it->second].version)==1)out[it->second]=a;
     }
     std::stable_sort(out.begin(),out.end(),[&](const fpkgi::CatalogItem& a,const fpkgi::CatalogItem& b){
-        return count(c,a.title_id)>count(c,b.title_id);
+        const auto x=count(c,a.title_id),y=count(c,b.title_id);
+        if(x!=y)return x>y;
+        return a.name==b.name?a.title_id<b.title_id:a.name<b.name;
     });return out;
 }
 std::vector<fpkgi::CatalogItem> news_apps(const std::vector<fpkgi::CatalogItem>& items,const std::set<std::string>& ids){

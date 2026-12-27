@@ -1,19 +1,24 @@
+#include "file_length.hpp"
 #include "catalog.hpp"
+#include "network_module.hpp"
 #include "store_ui.hpp"
+#include "navigation.hpp"
 #include "store_catalog.hpp"
 #include "store_runtime.hpp"
 #include "store_activity.hpp"
 #include "sha256.hpp"
 #include <ctime>
+#include <exception>
 #include <map>
 #include "http_client.hpp"
 #include "package_verify.hpp"
 #include "pixel_font.hpp"
-#include "pkg_installer.hpp"
 
 #include <SDL2/SDL.h>
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
+#include <orbis/Pad.h>
+#include <orbis/UserService.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -39,27 +44,26 @@ const int kHeight = 1080;
 const char* kCatalogUrlFile = "/app0/assets/store-url.txt";
 const char* kLangFile = "/data/PSXPloitsStore/language";
 // Production fallback, even if a mounted configuration file cannot be read.
-const char* kDefaultCatalogUrl = "https://psxploits.com/wp-json/psxploits-store/v1/catalog";
+const char* kDefaultCatalogUrl = "https://www.psxploits.com/wp-json/psxploits-store/v1/catalog";
+const char* kLegacyCatalogUrl = "https://psxploits.com/wp-json/psxploits-store/v1/catalog";
 std::string catalog_url = kDefaultCatalogUrl;
-bool official_catalog(){
-    return catalog_url==kDefaultCatalogUrl||
-           catalog_url=="https://www.psxploits.com/wp-json/psxploits-store/v1/catalog";
-}
+bool official_catalog(){return catalog_url==kDefaultCatalogUrl||catalog_url==kLegacyCatalogUrl;}
 const char* kBundledCatalog = "/app0/catalog.json";
 const char* kDataDirectory = "/data/PSXPloitsStore";
 const char* kCachedCatalog = "/data/PSXPloitsStore/catalog.json";
 const char* kDownloadDirectory = "/data/PSXPloitsStore/downloads";
+const char* kReadyDirectory = "/data/pkg";
 const char* kCoverDirectory = "/data/PSXPloitsStore/covers";
 const char* kActivityFile = "/data/PSXPloitsStore/activity.dat";
 const char* kAnalyticsFile = "/data/PSXPloitsStore/analytics";
 const char* kStatsCache = "/data/PSXPloitsStore/stats.json";
-std::string api_url(const char* suffix){return catalog_url.substr(0,catalog_url.size()-7)+suffix;}
+// Never forward a POST across a redirect. The old bare domain redirects to www.
+std::string api_url(const char* suffix){
+    return official_catalog()?std::string("https://www.psxploits.com/wp-json/psxploits-store/v1/")+suffix:std::string();
+}
 
 const size_t kMaxCatalogBytes = 2 * 1024 * 1024;
 const uint64_t kFreeSpaceReserve = 64ULL * 1024ULL * 1024ULL;
-const int kInstallPollLimit = 7200;
-const uint32_t kInstallPollDelayUs = 500000;
-const int kInstallStablePolls = 4;
 
 const char* kBootLogPaths[] = {
     "/mnt/usb0/PSXPloits-Store-boot.log",
@@ -76,9 +80,15 @@ void boot_trace(const char* stage, const char* detail = 0) {
     std::fwrite(line, 1, bytes, stderr);
     const int write_mode = std::strcmp(stage, "ENTRY") == 0 ? O_TRUNC : O_APPEND;
     for (size_t i = 0; i < sizeof(kBootLogPaths) / sizeof(kBootLogPaths[0]); ++i) {
+        if(write_mode==O_TRUNC){
+            const std::string previous=std::string(kBootLogPaths[i])+".previous";
+            rename(kBootLogPaths[i],previous.c_str());
+        }
         const int fd = open(kBootLogPaths[i],
-                            O_WRONLY | O_CREAT | write_mode | O_NOFOLLOW, 0600);
+                            O_WRONLY | O_CREAT | write_mode | O_NOFOLLOW, 0644);
         if (fd < 0) continue;
+        // Only this diagnostic file is readable via FTP; private caches remain 0600.
+        sceKernelFchmod(fd, 0644);
         const ssize_t ignored = write(fd, line, bytes);
         (void)ignored;
         fsync(fd);
@@ -86,24 +96,35 @@ void boot_trace(const char* stage, const char* detail = 0) {
     }
 }
 
+struct SharedState;
+void flush_activity(SharedState& state);
 struct SharedState {
     pthread_mutex_t mutex;
     bool mutex_ready;
     std::vector<CatalogItem> items;
     store::Socials socials;
-    std::map<std::string,std::string> images;
+    store::ImageMap images;
+    std::vector<std::string> cover_lru;
     bool demo = true;
     store::InstalledMap installed;
-    std::vector<CatalogItem> pending;
-    std::set<std::string> paused;
+    std::vector<CatalogItem> pending,completed,notices;
+    CatalogItem requested_delete;
+    bool deleting=false,completed_pending=false,checking_completed=false;
+    std::set<std::string> paused,failed;
+    bool saving=false,save_again=false;
     store::Activity activity;
     store::Counts counts;
     bool analytics=true, pause_requested=false, stats_available=false;
+    bool stats_pending=false,checking_stats=false,stats_cached=true;
+    uint32_t last_stats_sync=0;
     bool have_cached_catalog=false;
-    CatalogItem active, self_update;
+    CatalogItem active;
     std::string last_job_name,last_job_status;
-    bool cancel_requested=false, cancelable=false, exit_for_update=false;
-    bool cache_ok=false;
+    bool cancel_requested=false,cancelable=false;
+    bool cache_ok=false, scan_pending=false, refresh_pending=false, manual_refresh_pending=false, background_cover=false;
+    std::set<std::string> attempted_covers;
+    std::set<std::string> force_covers;
+    std::string cover_error;
     uint64_t image_revision=0;
     store::TransferRate speed;
     fpkgi::HttpClient http;
@@ -119,12 +140,15 @@ struct SharedState {
         mutex_ready = pthread_mutex_init(&mutex, 0) == 0;
     }
     ~SharedState() {
+        // A job can finish before the asynchronous activity writer. It holds
+        // a pointer to this state and must release it before the mutex dies.
+        if(mutex_ready)flush_activity(*this);
         http.shutdown();
         if (mutex_ready) pthread_mutex_destroy(&mutex);
     }
 };
 
-enum JobType { JobRefresh, JobInstall };
+enum JobType {JobRefresh, JobDownload, JobCovers, JobScan, JobCompleted, JobDelete, JobStats};
 
 struct JobArgs {
     SharedState* state;
@@ -193,19 +217,24 @@ void set_status(SharedState* state, const std::string& status, bool running, int
 
 void persist_locked(SharedState& state);
 std::string history_time();
-void finish_job(SharedState* state) {
+void finish_job(SharedState* state,bool release_worker=true) {
     pthread_mutex_lock(&state->mutex);
-    state->job_running = false;
+    std::string job_log;
     if(!state->active.pkg_url.empty()){
         state->last_job_name=state->active.name;state->last_job_status=state->status;
-        const std::string result=state->status=="DOWNLOAD PAUSED"?"paused":state->status=="DOWNLOAD CANCELED"?"canceled":
-            state->status.find("INSTALL COMPLETE")==0||state->status.find("INSTALL VERIFIED")==0?"installed":
-            state->status.find("STORE UPDATE QUEUED")==0?"submitted":"failed";
-        if(result!="installed")store::add_history(state->activity,state->active,result,history_time());
-        // A paused or interrupted transfer remains available for explicit retry.
-        if(result=="paused"||state->status.find("DOWNLOAD FAILED")==0){
+        if(state->last_error_code && state->status.find("0x")==std::string::npos){
+            std::ostringstream code;code<<" [0x"<<std::hex<<static_cast<uint32_t>(state->last_error_code)<<"]";
+            state->last_job_status+=code.str();
+        }
+        job_log=state->active.title_id+": "+state->last_job_status;
+        const std::string result=state->status=="PKG READY"?"downloaded":state->status=="DOWNLOAD PAUSED"?"paused":
+            state->status=="DOWNLOAD CANCELED"?"canceled":"failed";
+        if(result=="downloaded")state->notices.push_back(state->active);
+        else store::add_history(state->activity,state->active,result,history_time());
+        if(result=="paused"||result=="failed"){
             if(!store::contains_title(state->pending,state->active.title_id))state->pending.insert(state->pending.begin(),state->active);
             state->paused.insert(state->active.title_id);
+            if(result=="failed")state->failed.insert(state->active.title_id);
         }
     }
     state->cancelable=false;state->cancel_requested=false;state->pause_requested=false;state->active=CatalogItem();
@@ -213,7 +242,10 @@ void finish_job(SharedState* state) {
     state->speed.reset(SDL_GetTicks());
     state->current = 0;
     state->total = 0;
+    if(release_worker){state->job_running=false;state->checking_completed=false;}
+    state->background_cover=false;
     pthread_mutex_unlock(&state->mutex);
+    if(!job_log.empty())boot_trace("DOWNLOAD_RESULT",job_log.c_str());
 }
 
 void progress_callback(uint64_t current, uint64_t total, void* user) {
@@ -227,7 +259,7 @@ void progress_callback(uint64_t current, uint64_t total, void* user) {
     pthread_mutex_unlock(&state->mutex);
 }
 
-bool atomic_save(const std::string& path,const std::string& value,std::string& error) {
+bool atomic_save(const std::string& path,const std::string& value,std::string& error,bool durable=true) {
     const std::string temporary=path+".tmp";
     const int fd=open(temporary.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
     if(fd<0){error="cannot create temporary file";return false;}
@@ -237,7 +269,7 @@ bool atomic_save(const std::string& path,const std::string& value,std::string& e
         if(n<0&&errno==EINTR)continue;
         if(n<=0){ok=false;break;}off+=static_cast<size_t>(n);
     }
-    if(ok&&fsync(fd)!=0)ok=false;
+    if(ok&&durable&&fsync(fd)!=0)ok=false;
     if(close(fd)!=0)ok=false;
     if(!ok||rename(temporary.c_str(),path.c_str())!=0){remove(temporary.c_str());error="cannot save bounded cache";return false;}
     return true;
@@ -248,25 +280,77 @@ std::string history_time(){
     char text[32]={};if(value)std::strftime(text,sizeof(text),"%Y-%m-%d %H:%M UTC",value);
     return text;
 }
-void persist_locked(SharedState& state){
+std::string snapshot_locked(SharedState& state){
     // Called with the state mutex held, never while a transfer chunk is written.
     state.activity.queue.clear();
-    if(!state.active.pkg_url.empty()&&!state.exit_for_update&&!state.cancel_requested){
+    if(!state.active.pkg_url.empty()&&!state.cancel_requested){
         store::QueueEntry q;q.item=state.active;q.paused=state.pause_requested;state.activity.queue.push_back(q);
     }
     for(const auto& item:state.pending){
         if(item.title_id==state.active.title_id)continue;
-        store::QueueEntry q;q.item=item;q.paused=state.paused.count(item.title_id)!=0;state.activity.queue.push_back(q);
+        store::QueueEntry q;q.item=item;q.paused=state.paused.count(item.title_id)!=0;q.failed=state.failed.count(item.title_id)!=0;state.activity.queue.push_back(q);
     }
-    std::string error;const std::string serialized=store::serialize_activity(state.activity);
-    if(serialized.size()>store::kActivityLimit||!atomic_save(kActivityFile,serialized,error))boot_trace("ACTIVITY_SAVE_FAILED",error.c_str());
+    return store::serialize_activity(state.activity);
 }
+void save_snapshot(const std::string& serialized){
+    std::string error;
+    if(serialized.size()>store::kActivityLimit||!atomic_save(kActivityFile,serialized,error))
+        boot_trace("ACTIVITY_SAVE_FAILED",error.c_str());
+}
+// Exactly one writer owns the temporary file. Coalesce pending snapshots;
+// never hold the UI state lock across its disk writes or fsync.
+void* save_activity(void* raw){
+    SharedState& state=*static_cast<SharedState*>(raw);
+    pthread_mutex_lock(&state.mutex);
+    do {
+        state.save_again=false;
+        const auto snapshot=snapshot_locked(state);
+        pthread_mutex_unlock(&state.mutex);
+        save_snapshot(snapshot);
+        pthread_mutex_lock(&state.mutex);
+    }while(state.save_again);
+    state.saving=false;
+    pthread_mutex_unlock(&state.mutex);
+    return nullptr;
+}
+void persist_locked(SharedState& state){
+    if(state.saving){state.save_again=true;return;}
+    state.saving=true;
+    pthread_t thread;
+    if(pthread_create(&thread,nullptr,save_activity,&state)==0)pthread_detach(thread);
+    else {
+        state.saving=false;
+        save_snapshot(snapshot_locked(state)); // resource exhaustion fallback
+    }
+}
+void flush_activity(SharedState& state){
+    pthread_mutex_lock(&state.mutex);
+    while(state.saving){
+        pthread_mutex_unlock(&state.mutex);
+        SDL_Delay(5);
+        pthread_mutex_lock(&state.mutex);
+    }
+    pthread_mutex_unlock(&state.mutex);
+}
+std::string partial_file(const CatalogItem&);
+uint64_t partial_size(const std::string&,uint64_t);
+bool file_exists(const std::string&);
 void restore_activity(SharedState& state){
     std::string text,error;
     if(fpkgi::load_text_file(kActivityFile,store::kActivityLimit,text,error)&&store::parse_activity(text,state.activity)){
         for(const auto& q:state.activity.queue){
             if(q.item.title_id==store::kStoreTitleId)continue; // self-update always requires fresh confirmation
-            state.pending.push_back(q.item);if(q.paused)state.paused.insert(q.item.title_id);
+            state.pending.push_back(q.item);
+            if(q.paused)state.paused.insert(q.item.title_id);
+            if(q.failed)state.failed.insert(q.item.title_id);
+            // Old versions recorded interrupted installs as runnable downloads.
+            // Never resubmit a complete artifact unattended after a restart.
+            const auto final_path=std::string(kDownloadDirectory)+"/"+fpkgi::canonical_package_filename(q.item);
+            if(!q.paused&&(file_exists(final_path)||(q.item.size_bytes&&
+               partial_size(partial_file(q.item),q.item.size_bytes)==q.item.size_bytes))){
+                state.paused.insert(q.item.title_id);
+                boot_trace("RECOVERY_WAIT_FOR_X",q.item.title_id.c_str());
+            }
         }
     }
     if(!state.activity.baseline&&state.have_cached_catalog)store::observe_catalog(state.activity,state.items);
@@ -286,12 +370,11 @@ std::string event_id(){
     std::ostringstream seed;seed<<time(nullptr)<<":"<<SDL_GetTicks()<<":"<<++counter<<":"<<static_cast<const void*>(bytes);
     return fpkgi::sha256_bytes(seed.str()).substr(0,32);
 }
-void note_event(SharedState* state,const CatalogItem& item,const char* type){
+void note_download(SharedState* state,const CatalogItem& item){
     pthread_mutex_lock(&state->mutex);
-    if(std::strcmp(type,"download")==0)store::add_history(state->activity,item,"downloaded",history_time());
-    else if(std::strcmp(type,"install")==0)store::add_history(state->activity,item,"installed",history_time());
+    store::add_history(state->activity,item,"downloaded",history_time());
     if(state->analytics&&official_catalog()){
-        const std::string body=store::event_json(item,event_id(),type);
+        const std::string body=store::event_json(item,event_id(),"download");
         if(store::valid_event(body)){
             if(state->activity.events.size()>=128)state->activity.events.erase(state->activity.events.begin());
             state->activity.events.push_back(body);
@@ -299,32 +382,76 @@ void note_event(SharedState* state,const CatalogItem& item,const char* type){
     }
     persist_locked(*state);pthread_mutex_unlock(&state->mutex);
 }
+// Caller holds the state lock. Pause statistics work while a transfer is ready.
+bool has_queued_transfer(const SharedState& state){
+    for(const auto& item:state.pending)if(!state.paused.count(item.title_id))return true;
+    return false;
+}
+struct StatsGuard {
+    pthread_mutex_t& mutex;
+    explicit StatsGuard(SharedState& state):mutex(state.mutex){pthread_mutex_lock(&mutex);}
+    ~StatsGuard(){pthread_mutex_unlock(&mutex);}
+    StatsGuard(const StatsGuard&)=delete;
+    StatsGuard& operator=(const StatsGuard&)=delete;
+};
 void sync_analytics(SharedState* state,bool refresh_counts){
     if(!official_catalog())return;
     pthread_mutex_lock(&state->mutex);
-    bool send_events=state->analytics&&!state->activity.events.empty();
-    pthread_mutex_unlock(&state->mutex);
-    if(!refresh_counts&&!send_events)return;
-    std::string error;
-    if(!state->http.initialize(error))return;
-    for(int sent=0;sent<4;++sent){
-        pthread_mutex_lock(&state->mutex);
-        std::string body=state->analytics&&!state->activity.events.empty()?state->activity.events.front():std::string();
-        pthread_mutex_unlock(&state->mutex);if(body.empty())break;
-        int32_t status=0;
-        bool ok=state->http.post_json(api_url("events"),body,status,error);
-        if(!ok&&status!=400&&status!=410)break; // 404 older plugin: retain for a later retry
-        pthread_mutex_lock(&state->mutex);
-        if(!state->activity.events.empty()&&state->activity.events.front()==body){state->activity.events.erase(state->activity.events.begin());persist_locked(*state);}
+    const bool send_events=state->analytics&&!state->activity.events.empty();
+    if(has_queued_transfer(*state)||(!refresh_counts&&!send_events)){
+        if(refresh_counts)state->stats_pending=true;
         pthread_mutex_unlock(&state->mutex);
+        return;
     }
-    if(refresh_counts){
-        std::string json;store::Counts next;
-        if(state->http.get_text(api_url("stats"),512*1024,json,error)&&store::parse_counts(json,next)){
-            atomic_save(kStatsCache,json,error);
-            pthread_mutex_lock(&state->mutex);state->counts.swap(next);state->stats_available=true;pthread_mutex_unlock(&state->mutex);
+    state->checking_stats=true;
+    state->stats_pending=false;
+    pthread_mutex_unlock(&state->mutex);
+    bool fresh=false,more=false;
+    try{
+        std::string error;
+        if(state->http.initialize(error)){
+            // Keep the original event ID even if the acknowledgement is lost. WordPress
+            // deduplicates by that ID. Do not retry permanent schema/version errors.
+            for(int sent=0;sent<4;++sent){
+                std::string body;
+                {
+                    StatsGuard guard(*state);
+                    if(state->analytics&&!state->activity.events.empty()&&!has_queued_transfer(*state))
+                        body=state->activity.events.front();
+                }
+                if(body.empty())break;
+                int32_t status=0;
+                const bool ok=state->http.post_json(api_url("events"),body,status,error);
+                if(!ok)boot_trace("STATS_EVENT_HTTP",std::to_string(status).c_str());
+                if(!ok&&status!=400&&status!=410)break;
+                if(ok)boot_trace("STATS_EVENT_ACCEPTED");
+                StatsGuard guard(*state);
+                if(!state->activity.events.empty()&&state->activity.events.front()==body){
+                    state->activity.events.erase(state->activity.events.begin());
+                    persist_locked(*state);
+                }
+                more=sent==3&&state->analytics&&!state->activity.events.empty();
+            }
+            // The public endpoint may cache results for a minute. Read the actual server
+            // totals after posting, never add client estimates to the downloaded snapshot.
+            std::string json;store::Counts next;
+            const auto stats_url=api_url("stats?ts=")+std::to_string(time(nullptr));
+            if(state->http.get_text(stats_url,512*1024,json,error)&&store::parse_counts(json,next)){
+                atomic_save(kStatsCache,json,error);
+                pthread_mutex_lock(&state->mutex);
+                state->counts.swap(next);state->stats_available=true;
+                pthread_mutex_unlock(&state->mutex);
+                fresh=true;
+            }
         }
-    }
+    }catch(...){boot_trace("STATS_ERROR");}
+    if(!fresh)boot_trace("STATS_UNAVAILABLE");
+    pthread_mutex_lock(&state->mutex);
+    state->stats_cached=!fresh;
+    state->last_stats_sync=SDL_GetTicks();
+    state->checking_stats=false;
+    if(more)state->stats_pending=true;
+    pthread_mutex_unlock(&state->mutex);
 }
 std::string partial_file(const CatalogItem& item){
     // The full expected digest binds a partial to that exact catalog artifact.
@@ -334,71 +461,89 @@ uint64_t partial_size(const std::string& path,uint64_t limit){
     const int fd=open(path.c_str(),O_RDONLY|O_NOFOLLOW);
     if(fd<0)return 0;
     OrbisKernelStat info={};
-    bool ok=sceKernelFstat(fd,&info)==0&&S_ISREG(info.st_mode)&&info.st_size>=0;
-    close(fd);return ok&&static_cast<uint64_t>(info.st_size)<=limit?static_cast<uint64_t>(info.st_size):0;
+    uint64_t bytes=0;
+    bool ok=sceKernelFstat(fd,&info)==0&&S_ISREG(info.st_mode)&&fpkgi::file_length(fd,bytes);
+    close(fd);return ok&&bytes<=limit?bytes:0;
 }
 bool file_exists(const std::string& path){
     const int fd=open(path.c_str(),O_RDONLY|O_NOFOLLOW);
-    if(fd<0)return false;close(fd);return true;
+    if(fd<0)return false;
+    close(fd);return true;
 }
-store::Installed inspect_app(fpkgi::PackageInstaller& installer,const std::string& id){
-    store::Installed result;
-    std::string error;int32_t code=0;
-    if(!installer.query_installation(id,result.exists,result.updating,error,code))return result;
-    result.known=true;
-    if(!result.exists)return result;
-    if(id==store::kStoreTitleId){result.version=store::kStoreVersion;return result;}
-    // appmeta is the PS4's local application metadata, not data from WordPress.
-    const std::string paths[]={"/user/appmeta/"+id+"/param.sfo","/user/app/"+id+"/sce_sys/param.sfo"};
-    for(const auto& path:paths){
-        std::string data;
-        if(fpkgi::load_text_file(path.c_str(),65536,data,error)&&store::parse_sfo_version(data,id,result.version))break;
-    }
-    return result;
-}
+// Read local metadata only. The store does not invoke installation services.
 void scan_installed(SharedState* state,const std::vector<CatalogItem>& items){
-    fpkgi::PackageInstaller installer;store::InstalledMap result;
+    boot_trace("INSTALL_SCAN_BEGIN","local metadata");
+    store::InstalledMap result;
     for(const auto& item:items){
         if(item.title_id.empty()||result.count(item.title_id))continue;
-        result[item.title_id]=inspect_app(installer,item.title_id);
+        store::Installed info;
+        const std::string paths[]={"/user/appmeta/"+item.title_id+"/param.sfo","/user/app/"+item.title_id+"/sce_sys/param.sfo"};
+        for(const auto& path:paths){
+            std::string data,error;
+            if(fpkgi::load_text_file(path.c_str(),65536,data,error)&&store::parse_sfo_version(data,item.title_id,info.version)){
+                info.known=true;info.exists=true;break;
+            }
+        }
+        result[item.title_id]=info;
     }
-    // The executing store is known even if the system metadata query is unavailable.
     auto& self=result[store::kStoreTitleId];self.known=true;self.exists=true;self.version=store::kStoreVersion;
     pthread_mutex_lock(&state->mutex);state->installed.swap(result);pthread_mutex_unlock(&state->mutex);
+    boot_trace("INSTALL_SCAN_COMPLETE");
 }
-std::string cover_path(size_t slot){
-    char num[16];std::snprintf(num,sizeof(num),"/%02u.bin",static_cast<unsigned>(slot));
+std::string cover_path(const std::string& url){
+    // Fixed number of disk slots, validated against the URL inside each record.
+    // Hash collisions replace one cache entry; no image can be assigned to the wrong app.
+    uint32_t hash=2166136261U;
+    for(unsigned char c:url){hash^=c;hash*=16777619U;}
+    char num[24];std::snprintf(num,sizeof(num),"/v2-%03u.bin",unsigned(hash%store::kCoverSlots));
     return std::string(kCoverDirectory)+num;
 }
-void load_covers(SharedState* state,const std::vector<CatalogItem>& items,bool network,bool force){
-    size_t slot=0;std::string error;
-    std::map<std::string,std::string> loaded;std::set<std::string> seen;
-    for(const auto& item:items){
-        if(item.cover_url.empty()||!seen.insert(item.cover_url).second||slot>=store::kCoverSlots)continue;
-        const std::string path=cover_path(slot++);
-        std::string bytes,record;
-        bool cached=state->cache_ok&&fpkgi::load_text_file(path.c_str(),store::kCoverMax+2049,record,error)&&
-            store::decode_cover_record(record,item.cover_url,bytes);
-        if(network&&(!cached||force)){
-            std::string fresh;
-            if(state->http.get_text(item.cover_url,store::kCoverMax,fresh,error)&&store::valid_cover(fresh)){
-                bytes.swap(fresh);
-                if(state->cache_ok)atomic_save(path,store::cover_record(item.cover_url,bytes),error);
-            }
+// Called with the state mutex held. Retain the current and adjacent pages
+// across navigation while keeping the same 16-image bounded RAM budget.
+void touch_cover(SharedState& state,const std::string& url){
+    auto& order=state.cover_lru;
+    order.erase(std::remove(order.begin(),order.end(),url),order.end());
+    order.push_back(url);
+}
+void remember_cover(SharedState& state,const std::string& url,const store::ImagePtr& image){
+    if(!state.images.count(url)&&state.images.size()>=store::kCoverMemorySlots){
+        const std::string victim=state.cover_lru.front();
+        state.cover_lru.erase(state.cover_lru.begin());
+        state.images.erase(victim);
+        state.attempted_covers.erase(victim);
+    }
+    state.images[url]=image;touch_cover(state,url);++state.image_revision;
+}
+void load_cover(SharedState* state,const CatalogItem& item,bool force){
+    if(item.cover_url.empty())return;
+
+    const std::string path=cover_path(item.cover_url);
+    std::string bytes,record,error,fresh_record;
+    store::ImagePtr image;
+    const bool cached=state->cache_ok&&fpkgi::load_text_file(path.c_str(),store::kCoverMax+2049,record,error)
+        &&store::decode_cover_record(record,item.cover_url,bytes);
+    if(cached&&!force)image=store::decode_image(bytes,error);
+    if(!image){
+        std::string fresh;
+        if(!state->http.initialize(error)||!state->http.get_image(item.cover_url,store::kCoverMax,fresh,error)){
+            boot_trace("COVER_FETCH_FAILED",(item.title_id+": "+error).c_str());
+        }else{
+            image=store::decode_image(fresh,error);
+            if(!image)boot_trace("COVER_DECODE_FAILED",(item.title_id+": "+error).c_str());
+            else if(state->cache_ok)fresh_record=store::cover_record(item.cover_url,fresh);
         }
-        if(!bytes.empty()){
-            loaded[item.cover_url]=bytes;
-            if(network){
-                pthread_mutex_lock(&state->mutex);
-                auto it=state->images.find(item.cover_url);
-                if(it==state->images.end()||it->second!=bytes){state->images[item.cover_url]=bytes;++state->image_revision;}
-                pthread_mutex_unlock(&state->mutex);
-            }
-        }
+        // A temporary network error need not hide a previously cached, valid image.
+        if(!image&&cached)image=store::decode_image(bytes,error);
     }
     pthread_mutex_lock(&state->mutex);
-    if(state->images!=loaded){state->images.swap(loaded);++state->image_revision;}
+    if(!image&&state->cover_error.empty())state->cover_error=item.title_id+": "+(error.empty()?"image unavailable":error);
+    if(image){
+        remember_cover(*state,item.cover_url,image);
+    }
     pthread_mutex_unlock(&state->mutex);
+    if(!fresh_record.empty()&&!atomic_save(path,fresh_record,error,false))
+        boot_trace("COVER_CACHE_SAVE_FAILED",(item.title_id+": "+error).c_str());
+
 }
 bool cancel_download(void* user){
     SharedState* state=static_cast<SharedState*>(user);
@@ -454,10 +599,14 @@ std::string human_bytes(uint64_t bytes) {
 }
 
 void refresh_catalog(SharedState* state,bool force_covers) {
-    // Scan cached entries even when the network is unavailable.
-    std::vector<CatalogItem> initial;
-    pthread_mutex_lock(&state->mutex);initial=state->items;pthread_mutex_unlock(&state->mutex);
-    scan_installed(state,initial);
+    pthread_mutex_lock(&state->mutex);
+    state->attempted_covers.clear();state->force_covers.clear();state->cover_error.clear();
+    state->scan_pending=true;
+    if(force_covers){
+        // Keep old decoded covers visible until new versions arrive.
+        for(const auto& item:state->items)state->force_covers.insert(item.cover_url);
+    }
+    pthread_mutex_unlock(&state->mutex);
     boot_trace("REFRESH_BEGIN");
     set_status(state, "REFRESHING CATALOG", true);
     std::string error;
@@ -504,51 +653,232 @@ void refresh_catalog(SharedState* state,bool force_covers) {
     state->items=parsed;
     state->socials=socials;
     state->demo=false;
-    state->self_update=official_catalog()?store::latest_store_update(parsed):CatalogItem();
+    state->completed_pending=true;
     state->status = updated_status.str();
     state->current = state->total = 0;
     state->last_error_code = 0;
     persist_locked(*state);
     pthread_mutex_unlock(&state->mutex);
-    load_covers(state,parsed,false,false);
-    scan_installed(state,parsed);
-    load_covers(state,parsed,true,force_covers);
-    sync_analytics(state,true);
+    // The main loop prioritizes visible covers and downloads before the installed-app scan.
+    if(force_covers){pthread_mutex_lock(&state->mutex);for(const auto& item:parsed)state->force_covers.insert(item.cover_url);pthread_mutex_unlock(&state->mutex);}
     boot_trace("REFRESH_COMPLETE");
 }
 
-void install_package(SharedState* state, const CatalogItem& item) {
-    std::string error;
-    const bool self=item.title_id==store::kStoreTitleId;
-    fpkgi::PackageInstaller installer;
-    auto installed=inspect_app(installer,item.title_id);
-    bool allow_update=false;
-    if(self){
-        if(!official_catalog()||store::compare_versions(item.version,store::kStoreVersion)!=1){
-            set_status(state,"UPDATE NOT AUTHORIZED",false);return;
-        }
-        allow_update=true;
-    }else if(!installed.known){
-        set_status(state,"INSTALLATION STATE UNKNOWN - TRY REFRESH",false);return;
-    }else if(installed.exists){
-        if(installed.updating||store::compare_versions(item.version,installed.version)!=1){
-            set_status(state,"ALREADY INSTALLED OR VERSION UNKNOWN",false);return;
-        }
-        allow_update=true;
+// The GoldHEN directory is shared. Never chmod an existing directory or
+// enumerate, change or remove files belonging to other applications.
+bool ready_directory(std::string& error){
+    const bool created=mkdir(kReadyDirectory,0755)==0;
+    if(!created&&errno!=EEXIST){error="cannot create /data/pkg";return false;}
+    const int fd=open(kReadyDirectory,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+    if(fd<0){error="cannot open /data/pkg";return false;}
+    OrbisKernelStat st={};
+    const bool ok=sceKernelFstat(fd,&st)==0&&S_ISDIR(st.st_mode)&&
+                  (!created||sceKernelFchmod(fd,0755)==0);
+    close(fd);
+    if(!ok)error="unsafe /data/pkg directory";
+    return ok;
+}
+std::string ready_path(const CatalogItem& item){
+    return std::string(kReadyDirectory)+"/"+store::ready_filename(item);
+}
+std::string legacy_path(const CatalogItem& item){
+    return std::string(kDownloadDirectory)+"/"+fpkgi::canonical_package_filename(item);
+}
+bool valid_ready_source(const CatalogItem& a){
+    return a.title_id!=store::kStoreTitleId && a.title_id.compare(0,4,"PXTS")!=0 &&
+           a.title_id.size()==9 && a.title_id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ")==4 &&
+           a.title_id.find_first_not_of("0123456789",4)==std::string::npos && a.size_bytes>=100 && a.sha256.size()==64 &&
+           a.sha256.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
+bool verify_ready(const CatalogItem& item,const std::string& path,std::string& error){
+    fpkgi::PackageVerification result;std::string id;
+    return valid_ready_source(item)&&
+           fpkgi::verify_package_file(path.c_str(),item.size_bytes,item.sha256,result,error)&&
+           fpkgi::read_package_content_id(path.c_str(),item.title_id,id,error);
+}
+bool publish_verified(const CatalogItem& item,const std::string& source,std::string& error){
+    if(!ready_directory(error))return false;
+    const auto dest=ready_path(item);
+    const int existing=open(dest.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if(existing>=0){close(existing);error="name already in use";return false;}
+    if(errno!=ENOENT){error="destination is not accessible";return false;}
+    // Both directories are on /data. The only writer in the store is this
+    // worker. A partial file never has a public name, even on a failed move.
+    const int fd=open(source.c_str(),O_RDONLY|O_NOFOLLOW);
+    if(fd<0){error="cannot reopen verified package";return false;}
+    OrbisKernelStat info={};
+    const bool ok=sceKernelFstat(fd,&info)==0&&S_ISREG(info.st_mode)&&sceKernelFchmod(fd,0644)==0;
+    if(!ok||rename(source.c_str(),dest.c_str())!=0){
+        if(ok)sceKernelFchmod(fd,info.st_mode&0777);
+        close(fd);error="cannot publish verified file";return false;
     }
-    const std::string filename = fpkgi::canonical_package_filename(item);
-    const std::string pkg_path = std::string(kDownloadDirectory) + "/" + filename;
-    const std::string partial_path = partial_file(item);
-
-    fpkgi::PackageVerification verification;
-    if (file_exists(pkg_path)) {
-        set_status(state, "VERIFYING EXISTING PACKAGE", true);
-        if (!fpkgi::verify_package_file(pkg_path.c_str(), item.size_bytes, item.sha256, verification, error)) {
-            set_status(state, "EXISTING PACKAGE INVALID - FILE KEPT: " + error, false);
-            return;
+    close(fd);
+    boot_trace("PKG_READY",dest.c_str());return true;
+}
+std::string ready_index(){return std::string(kDataDirectory)+"/completed-v1.txt";}
+const size_t kCompletedLimit=8*1024*1024;
+void write_completed(const std::vector<CatalogItem>& list){
+    std::string index="PSXP-COMPLETED-1\n",error;
+    for(const auto& item:list){
+        const auto row=store::completed_record(item);
+        if(index.size()+row.size()+1>kCompletedLimit){boot_trace("COMPLETED_INDEX_LIMIT");break;}
+        index+=row+"\n";
+    }
+    if(!atomic_save(ready_index(),index,error))boot_trace("COMPLETED_INDEX_ERROR",error.c_str());
+}
+void remember_completed(SharedState& state,const CatalogItem& item){
+    pthread_mutex_lock(&state.mutex);
+    auto& list=state.completed;
+    int pos=store::completed_index(item,list);
+    if(pos<0)list.insert(list.begin(),item);
+    const auto saved=list;
+    pthread_mutex_unlock(&state.mutex);
+    write_completed(saved);
+}
+// Called by the single worker. Restore retained packages even when no
+// catalog is online, including different versions of the same application.
+void scan_completed(SharedState* state){
+    std::string raw,error;
+    if(!ready_directory(error)){
+        boot_trace("PKG_DIRECTORY_FAILED",error.c_str());
+        set_status(state,"PKG EXPORT FAILED - /data/pkg",false);return;
+    }
+    std::vector<CatalogItem> candidates,ready;
+    std::set<std::string> paths;
+    if(fpkgi::load_text_file(ready_index().c_str(),kCompletedLimit,raw,error)){
+        std::istringstream input(raw);std::string row;
+        if(std::getline(input,row)&&row=="PSXP-COMPLETED-1"){
+            while(std::getline(input,row)&&ready.size()<4096){
+                std::vector<CatalogItem> items;store::Socials socials;
+                if(!store::parse(row,items,socials,error)||items.size()!=1)continue;
+                const auto& item=items[0];if(!valid_ready_source(item))continue;
+                const auto path=ready_path(item);std::string id;
+                // Fast index refresh. Deletion rechecks the full digest on the worker.
+                if(partial_size(path,item.size_bytes)==item.size_bytes&&
+                   fpkgi::read_package_content_id(path.c_str(),item.title_id,id,error)&&paths.insert(path).second)
+                    ready.push_back(item);
+            }
         }
-        set_status(state, "EXISTING PACKAGE VERIFIED", true);
-    } else {
+    }
+    pthread_mutex_lock(&state->mutex);
+    candidates=state->pending;
+    candidates.insert(candidates.end(),state->items.begin(),state->items.end());
+    candidates.insert(candidates.end(),state->completed.begin(),state->completed.end());
+    pthread_mutex_unlock(&state->mutex);
+    bool failed=false;
+    for(const auto& item:candidates){
+        if(!valid_ready_source(item))continue;
+        const auto dest=ready_path(item);
+        if(paths.count(dest)||store::completed_index(item,ready)>=0)continue;
+        const auto legacy=legacy_path(item);
+        if(file_exists(dest)){
+            if(!verify_ready(item,dest,error)){boot_trace("COMPLETED_CONFLICT",item.title_id.c_str());continue;}
+        }else if(file_exists(legacy)){
+            if(!verify_ready(item,legacy,error)){boot_trace("LEGACY_CHECK_FAILED",item.title_id.c_str());continue;}
+            if(!publish_verified(item,legacy,error)){failed=true;boot_trace("PKG_EXPORT_FAILED",error.c_str());continue;}
+            boot_trace("LEGACY_MOVED",item.title_id.c_str());
+        }else continue;
+        ready.push_back(item);paths.insert(dest);
+    }
+    pthread_mutex_lock(&state->mutex);
+    state->completed=ready;
+    bool changed=false;
+    for(auto it=state->pending.begin();it!=state->pending.end();){
+        if(store::completed_index(*it,ready)<0){++it;continue;}
+        state->paused.erase(it->title_id);state->failed.erase(it->title_id);
+        it=state->pending.erase(it);changed=true;
+    }
+    if(changed)persist_locked(*state);
+    pthread_mutex_unlock(&state->mutex);
+    write_completed(ready);
+    if(failed)set_status(state,"PKG EXPORT FAILED - /data/pkg",false);
+    boot_trace("COMPLETED_COUNT",std::to_string(ready.size()).c_str());
+}
+
+// Only work on the exact file selected from Completadas. Never enumerate
+// /data/pkg or derive a deletion target from a catalogue URL or a row number.
+enum EraseResult {Removed, Gone, Changed, CannotRemove};
+EraseResult erase_selected(const CatalogItem& item){
+    std::string error,digest;
+    if(!valid_ready_source(item)||!ready_directory(error))return CannotRemove;
+    const auto name=store::ready_filename(item);
+    if(name.compare(0,5,"PSXP_")||name.size()>255||name.find_first_of("/\\")!=std::string::npos||
+       name.find('\0')!=std::string::npos||name.substr(name.size()-4)!=".pkg")return CannotRemove;
+    const std::string path=ready_path(item);
+    const int flags=O_RDONLY|O_NONBLOCK|O_NOFOLLOW;
+    const int fd=open(path.c_str(),flags);
+    if(fd<0)return errno==ENOENT?Gone:CannotRemove;
+    OrbisKernelStat before={},after={};
+    uint64_t length=0;
+    const bool match=sceKernelFstat(fd,&before)==0&&S_ISREG(before.st_mode)&&
+        fpkgi::file_length(fd,length)&&length==item.size_bytes&&
+        fpkgi::sha256_fd(fd,item.size_bytes,digest,error)&&digest==item.sha256;
+    // Keep the original descriptor open while rechecking the directory entry.
+    const int current=match?open(path.c_str(),flags):-1;
+    const bool same=current>=0&&sceKernelFstat(current,&after)==0&&S_ISREG(after.st_mode)&&
+        after.st_dev==before.st_dev&&after.st_ino==before.st_ino&&
+        fpkgi::file_length(current,length)&&length==item.size_bytes;
+    const auto result=!same?Changed:unlink(path.c_str())==0?Removed:CannotRemove;
+    if(current>=0)close(current);
+    close(fd);
+    return result;
+}
+void delete_completed(SharedState& state,const CatalogItem& chosen){
+    pthread_mutex_lock(&state.mutex);
+    const int pos=store::completed_index(chosen,state.completed);
+    const bool allowed=pos>=0&&state.active.title_id!=chosen.title_id&&
+        !store::contains_title(state.pending,chosen.title_id)&&
+        store::ready_filename(state.completed[pos])==store::ready_filename(chosen);
+    pthread_mutex_unlock(&state.mutex);
+    const auto result=allowed?erase_selected(chosen):CannotRemove;
+    const char* status=result==Removed?"PKG DELETED":result==Gone?"PKG MISSING":
+                       result==Changed?"PKG CHANGED":"PKG DELETE FAILED";
+    const bool discard=result==Removed||result==Gone;
+    std::vector<CatalogItem> saved;
+    pthread_mutex_lock(&state.mutex);
+    if(discard){
+        // The worker serializes all modifications of the completed index.
+        state.completed.erase(state.completed.begin()+pos);
+        saved=state.completed;
+        if(result==Removed){
+            store::add_history(state.activity,chosen,"deleted",history_time());
+            persist_locked(state);
+        }
+    }
+    state.last_job_name=chosen.name;state.last_job_status=state.status=status;
+    pthread_mutex_unlock(&state.mutex);
+    if(discard)write_completed(saved);
+    boot_trace(status,chosen.title_id.c_str());
+}
+// Called under the UI mutex after handling the current pad sample. A second
+// completion must never overwrite the first dialog or a delete confirmation.
+bool present_completion(SharedState& state,store::View& view){
+    while(view.dialog==store::NoDialog&&!state.notices.empty()){
+        const CatalogItem item=state.notices.front();
+        state.notices.erase(state.notices.begin());
+        const int index=store::completed_index(item,state.completed);
+        if(index<0)continue;
+        view.chosen_pkg=state.completed[index];view.dialog=store::DownloadGuide;
+        return true;
+    }
+    return false;
+}
+void process_package(SharedState* state,const CatalogItem& item){
+    std::string error;
+    if(!valid_ready_source(item)){set_status(state,"PACKAGE VERIFY FAILED - METADATA",false);return;}
+    if(!ready_directory(error)){
+        boot_trace("PKG_DIRECTORY_FAILED",error.c_str());
+        set_status(state,"PKG EXPORT FAILED - /data/pkg",false);return;
+    }
+    const std::string pkg_path=ready_path(item);
+    const std::string partial_path=partial_file(item);
+    const auto legacy=legacy_path(item);
+    boot_trace("PACKAGE_BEGIN",item.title_id.c_str());
+    const bool ready=file_exists(pkg_path);
+    const bool old=!ready&&file_exists(legacy);
+    const bool partial_complete=partial_size(partial_path,item.size_bytes)==item.size_bytes;
+    const bool transfer=!ready&&!old&&!partial_complete;
+    if(transfer){
         bool space_known = false;
         uint64_t available = 0;
         if (!preflight_space(item.size_bytes-partial_size(partial_path,item.size_bytes), space_known, available, error)) {
@@ -563,10 +893,12 @@ void install_package(SharedState* state, const CatalogItem& item) {
             return;
         }
         uint64_t downloaded = 0;
+        boot_trace("TRANSFER_BEGIN","TurboDL embedded / verified HTTPS");
         download_phase(state,true);
         const bool downloaded_ok=state->http.download(item.pkg_url, partial_path.c_str(), item.size_bytes,
                            progress_callback, state, downloaded, error,cancel_download);
         download_phase(state,false);
+        boot_trace(downloaded_ok?"TRANSFER_OK":"TRANSFER_STOPPED",std::to_string(downloaded).c_str());
         pthread_mutex_lock(&state->mutex);
         const bool canceled=state->cancel_requested,paused=state->pause_requested;
         pthread_mutex_unlock(&state->mutex);
@@ -579,104 +911,33 @@ void install_package(SharedState* state, const CatalogItem& item) {
             set_status(state,"DOWNLOAD FAILED - PARTIAL KEPT: "+error,false);return;
         }
 
-        set_status(state, "VERIFYING PACKAGE", true);
-        if (!fpkgi::verify_package_file(partial_path.c_str(), item.size_bytes, item.sha256,
-                                        verification, error)) {
-            if(error=="package SHA-256 mismatch"||error=="package magic mismatch (expected 7F 43 4E 54)"){
-                if(remove(partial_path.c_str())==0){set_status(state,"PACKAGE VERIFY FAILED - INVALID PARTIAL REMOVED: "+error,false);return;}
-            }
-            set_status(state, "PACKAGE VERIFY FAILED - PARTIAL KEPT: " + error, false);
-            return;
-        }
-        if (file_exists(pkg_path)) {
-            set_status(state, "FINAL PACKAGE APPEARED DURING DOWNLOAD - BOTH FILES KEPT", false);
-            return;
-        }
-        if (rename(partial_path.c_str(), pkg_path.c_str()) != 0) {
-            set_status(state, "PACKAGE VERIFIED BUT FINAL RENAME FAILED - PARTIAL KEPT", false);
-            return;
-        }
-        note_event(state,item,"download");
     }
-
-    if(allow_update&&!self){
-        auto latest=inspect_app(installer,item.title_id);
-        if(!latest.known||!latest.exists||latest.updating||store::compare_versions(item.version,latest.version)!=1){
-            set_status(state,"UPDATE STATE CHANGED - PKG KEPT",false);return;
+    const std::string source=ready?pkg_path:old?legacy:partial_path;
+    set_status(state,ready||old?"VERIFYING EXISTING PACKAGE":"VERIFYING PACKAGE",true);
+    if(!verify_ready(item,source,error)){
+        boot_trace("PKG_VERIFY_FAILED",error.c_str());
+        if(!ready&&!old&&(error=="package SHA-256 mismatch"||error=="package magic mismatch (expected 7F 43 4E 54)"||
+                         error=="PKG content ID does not match expected title ID")&&remove(source.c_str())==0){
+            set_status(state,"PACKAGE VERIFY FAILED - INVALID PARTIAL REMOVED: "+error,false);return;
         }
-    }
-    progress_callback(0, 0, state);
-    set_status(state, "SUBMITTING VERIFIED PACKAGE TO BGFT", true);
-    int32_t error_code = 0;
-    int32_t task_id = -1;
-    std::string package_title_id;
-    if (!installer.enqueue(pkg_path.c_str(), item.name, item.title_id, item.size_bytes,
-                           task_id, package_title_id, error, error_code,allow_update)) {
-        set_status(state, "BGFT START FAILED - PKG KEPT: " + error, false, error_code);
+        set_status(state,(ready||old?"EXISTING PACKAGE INVALID - FILE KEPT: ":"PACKAGE VERIFY FAILED - PARTIAL KEPT: ")+error,false);
+        if(ready){
+            pthread_mutex_lock(&state->mutex);
+            int i=store::completed_index(item,state->completed);
+            if(i>=0)state->completed.erase(state->completed.begin()+i);
+            const auto saved=state->completed;
+            pthread_mutex_unlock(&state->mutex);write_completed(saved);
+        }
         return;
     }
-
-    if(self){
-        // The system installation service owns the accepted task. The source
-        // PKG must stay on disk while the currently running app exits.
-        pthread_mutex_lock(&state->mutex);
-        state->exit_for_update=true;state->self_update=CatalogItem();
-        pthread_mutex_unlock(&state->mutex);
-        set_status(state,"STORE UPDATE QUEUED - CLOSE STORE",false);return;
+    boot_trace("CONTENT_ID_OK",item.title_id.c_str());
+    if(!ready&&!publish_verified(item,source,error)){
+        boot_trace("PKG_EXPORT_FAILED",error.c_str());
+        set_status(state,"PKG EXPORT FAILED - /data/pkg",false);return;
     }
-    {
-        std::ostringstream status;
-        status << "BGFT TASK " << task_id << " INSTALLING " << package_title_id;
-        set_status(state, status.str(), true);
-    }
-
-    int stable_polls = 0;
-    for (int poll = 0; poll < kInstallPollLimit; ++poll) {
-        uint64_t transferred = 0;
-        uint64_t total = 0;
-        bool bgft_completed = false;
-        int32_t task_error = 0;
-        if (!installer.progress(task_id, transferred, total, bgft_completed, task_error,
-                                error, error_code)) {
-            set_status(state, "BGFT PROGRESS FAILED - PKG KEPT: " + error, false, error_code);
-            return;
-        }
-        progress_callback(transferred, total, state);
-        if (task_error != 0) {
-            set_status(state, "BGFT TASK FAILED - PKG KEPT", false, task_error);
-            return;
-        }
-
-        bool exists = false;
-        bool updating = true;
-        if (!installer.query_installation(package_title_id, exists, updating, error, error_code)) {
-            set_status(state, "INSTALL CHECK FAILED - PKG KEPT: " + error, false, error_code);
-            return;
-        }
-        if (bgft_completed && exists && !updating) {
-            ++stable_polls;
-            if (stable_polls >= kInstallStablePolls) {
-                auto detected=inspect_app(installer,package_title_id);
-                pthread_mutex_lock(&state->mutex);
-                state->installed[package_title_id]=detected;
-                pthread_mutex_unlock(&state->mutex);
-                if(allow_update&&store::compare_versions(detected.version,item.version)!=0){
-                    set_status(state,"UPDATE VERSION NOT VERIFIED - PKG KEPT",false);return;
-                }
-                note_event(state,item,"install");
-                if (remove(pkg_path.c_str()) != 0) {
-                    set_status(state, "INSTALL VERIFIED - LOCAL PKG DELETE FAILED", false);
-                } else {
-                    set_status(state, "INSTALL COMPLETE - VERIFIED LOCAL PKG DELETED", false);
-                }
-                return;
-            }
-        } else {
-            stable_polls = 0;
-        }
-        sceKernelUsleep(kInstallPollDelayUs);
-    }
-    set_status(state, "INSTALL VERIFY TIMEOUT - PKG KEPT", false);
+    remember_completed(*state,item);
+    if(!ready&&!old)note_download(state,item);
+    set_status(state,"PKG READY",false);
 }
 
 void* job_main(void* raw) {
@@ -687,34 +948,83 @@ void* job_main(void* raw) {
     const bool force_covers=args->force_covers;
     delete args;
 
-    if (type == JobRefresh) refresh_catalog(state,force_covers);
-    else {install_package(state,item);sync_analytics(state,false);}
-    finish_job(state);
+    if(type!=JobCovers)
+        boot_trace("WORKER_START",type==JobRefresh?"catalog":type==JobScan?"installed scan":
+                   type==JobStats?"stats":type==JobCompleted?"completed scan":type==JobDelete?"delete download":"download");
+    if(type==JobCompleted){
+        try{scan_completed(state);}catch(...){set_status(state,"PKG INDEX FAILED",false);}
+        pthread_mutex_lock(&state->mutex);state->checking_completed=false;pthread_mutex_unlock(&state->mutex);
+    }
+    else if (type == JobRefresh) refresh_catalog(state,force_covers);
+    else if(type==JobCovers)load_cover(state,item,force_covers);
+    else if(type==JobDelete){
+        try{delete_completed(*state,item);}catch(...){set_status(state,"PKG DELETE FAILED",false);}
+        pthread_mutex_lock(&state->mutex);state->deleting=false;pthread_mutex_unlock(&state->mutex);
+    }else if(type==JobStats){
+        sync_analytics(state,true);
+    }else if(type==JobScan){
+        std::vector<CatalogItem> items;
+        pthread_mutex_lock(&state->mutex);items=state->items;pthread_mutex_unlock(&state->mutex);
+        scan_installed(state,items);
+        sync_analytics(state,true);
+    }else {
+        try{
+            process_package(state,item);
+        }catch(...){
+            boot_trace("DOWNLOAD_EXCEPTION");
+            set_status(state,"DOWNLOAD FAILED - EXCEPTION - FILE KEPT",false);
+        }
+        // Make pause/error/success visible before the optional statistics request.
+        // The worker stays reserved until analytics has finished.
+        finish_job(state,false);
+        sync_analytics(state,false);
+    }
+    if(type==JobRefresh)finish_job(state);
+    else {pthread_mutex_lock(&state->mutex);state->job_running=false;state->background_cover=false;pthread_mutex_unlock(&state->mutex);}
     return 0;
 }
 
-bool start_job(SharedState& state, JobType type, const CatalogItem* item,bool force_covers=false) {
+bool start_job(SharedState& state,JobType type,const CatalogItem* item,bool force_covers=false){
     pthread_mutex_lock(&state.mutex);
     if (state.job_running) {
         pthread_mutex_unlock(&state.mutex);
         return false;
     }
-    state.job_running = true;
-    state.active=item?*item:CatalogItem();state.cancel_requested=false;state.pause_requested=false;state.cancelable=false;
-    state.speed.reset(SDL_GetTicks());
-    state.current = state.total = 0;
-    state.last_error_code = 0;
-    state.status = type == JobRefresh ? "STARTING CATALOG REFRESH" : "STARTING DOWNLOAD";
-    persist_locked(state);
+    // Move pending -> active atomically so a concurrent save cannot omit it.
+    if(type==JobDownload&&item){
+        for(auto it=state.pending.begin();it!=state.pending.end();++it){
+            if(it->title_id==item->title_id){state.pending.erase(it);break;}
+        }
+    }
+    state.job_running = true;state.background_cover=type==JobCovers;
+    state.deleting=type==JobDelete;
+    state.checking_completed=type==JobCompleted;
+    state.active=type==JobDownload&&item?*item:CatalogItem();state.cancel_requested=false;state.pause_requested=false;state.cancelable=false;
+    if(type==JobRefresh||type==JobDownload||type==JobDelete){state.speed.reset(SDL_GetTicks());state.current=state.total=0;state.last_error_code=0;}
+    if(type==JobRefresh)state.status="STARTING CATALOG REFRESH";
+    else if(type==JobDelete)state.status="PKG DELETING";
+    else if(type==JobDownload){state.status="STARTING DOWNLOAD";persist_locked(state);}
     pthread_mutex_unlock(&state.mutex);
+
 
     JobArgs* args = new JobArgs;
     args->state = &state;
     args->type = type;args->force_covers=force_covers;
     if (item) args->item = *item;
     pthread_t thread;
-    if (pthread_create(&thread, 0, job_main, args) != 0) {
+    pthread_attr_t attr;
+    int result=pthread_attr_init(&attr);
+    if(result==0){
+        result=pthread_attr_setstacksize(&attr,2*1024*1024);
+        if(result==0)result=pthread_create(&thread,&attr,job_main,args);
+        pthread_attr_destroy(&attr);
+    }
+    if (result != 0) {
         delete args;
+        pthread_mutex_lock(&state.mutex);
+        state.deleting=false;
+        if(type==JobStats)state.stats_pending=false;
+        pthread_mutex_unlock(&state.mutex);
         set_status(&state, "COULD NOT CREATE WORKER THREAD", false);
         finish_job(&state);
         return false;
@@ -754,7 +1064,7 @@ void load_config(store::View& v) {
         }
         while(!value.empty()&&(value.back()=='\n'||value.back()=='\r'||value.back()==' '))value.pop_back();
         if(value.compare(0,8,"https://")==0&&fpkgi::validate_http_url(value,error)) {
-            catalog_url=value;
+            catalog_url=value==kLegacyCatalogUrl?kDefaultCatalogUrl:value;
             boot_trace("CONFIG_SOURCE",path);
             break;
         }
@@ -771,13 +1081,19 @@ void save_language(int l) {
 store::Frame frame(SharedState& state) {
     store::Frame result;result.items=state.items;result.socials=state.socials;result.demo=state.demo;
     result.busy=state.job_running;result.status=state.status;result.current=state.current;result.total=state.total;
+    result.completed=state.completed;
+    result.checking_completed=state.checking_completed||(state.completed_pending&&state.completed.empty());
+    result.deleting=state.deleting||!state.requested_delete.title_id.empty();
     result.code=state.last_error_code;result.installed=state.installed;
     result.pending=state.pending;result.active=state.active;result.cancelable=state.cancelable&&!state.cancel_requested&&!state.pause_requested;
-    result.paused=state.paused;result.history=state.activity.history;result.news=state.activity.news;result.unread=state.activity.unread;
+    result.paused=state.paused;result.failed=state.failed;result.history=state.activity.history;result.news=state.activity.news;result.unread=state.activity.unread;
+    result.checking_stats=state.checking_stats||state.stats_pending;
+    result.unsent_stats=state.analytics&&!state.activity.events.empty();
+    result.stats_cached=state.stats_available&&state.stats_cached;
     result.counts=state.counts;result.stats_available=state.stats_available;result.analytics=state.analytics;
     result.rate=state.cancelable?state.speed.rate:0;result.eta=state.speed.remaining(state.current,state.total);
     result.last_job_name=state.last_job_name;result.last_job_status=state.last_job_status;
-    result.self_update=state.self_update;result.exit_for_update=state.exit_for_update;result.image_revision=state.image_revision;
+    result.cover_error=state.cover_error;result.image_revision=state.image_revision;
     return result;
 }
 } // namespace
@@ -786,8 +1102,16 @@ int main(int, char**) {
     setvbuf(stdout, 0, _IONBF, 0);
     umask(0077);
     boot_trace("ENTRY", store::kStoreVersion);
-
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0) {
+    boot_trace("DOWNLOAD_PROFILE","01.28 /data/pkg manual installation");
+    const OrbisSysModuleInternal services[]={ORBIS_SYSMODULE_INTERNAL_SYSCORE,
+        ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE,ORBIS_SYSMODULE_INTERNAL_USER_SERVICE,
+        ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT,ORBIS_SYSMODULE_INTERNAL_PAD,
+        ORBIS_SYSMODULE_INTERNAL_NET,ORBIS_SYSMODULE_INTERNAL_NETCTL};
+    for(auto id:services){
+        if(id==ORBIS_SYSMODULE_INTERNAL_NET)fpkgi::load_network_module();
+        else sceSysmoduleLoadModuleInternal(id);
+    }
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         boot_trace("SDL_INIT_FAILED", SDL_GetError());
         return 1;
     }
@@ -816,8 +1140,19 @@ int main(int, char**) {
     }
     boot_trace("SDL_RENDERER_READY");
 
-    SDL_Joystick* joystick = SDL_NumJoysticks() > 0 ? SDL_JoystickOpen(0) : 0;
+    const int32_t user_init=sceUserServiceInitialize(nullptr);
+    boot_trace("USER_SERVICE_RESULT",std::to_string(user_init).c_str());
+    scePadInit();
+    int32_t user_id=-1, pad=-1;
+    if(sceUserServiceGetInitialUser(&user_id)==0&&user_id>=0){
+        pad=scePadOpen(user_id,0,0,nullptr);
+    }
+    SDL_Joystick* joystick=nullptr;
+    if(pad<0&&SDL_InitSubSystem(SDL_INIT_JOYSTICK)==0&&SDL_NumJoysticks()>0)
+        joystick=SDL_JoystickOpen(0);
+    boot_trace("INPUT",pad>=0?"native":"SDL fallback");
     SharedState state;
+    state.completed_pending=true;
     if (!state.mutex_ready) {
         boot_trace("MUTEX_INIT_FAILED");
         if (joystick) SDL_JoystickClose(joystick);
@@ -830,6 +1165,7 @@ int main(int, char**) {
     store::UI ui(renderer,"/app0/assets/font.bmp");
     state.items=store::demo();
     ui.render(view,frame(state),state.images);
+    SDL_RenderPresent(renderer);
     SDL_UpdateWindowSurface(window);
     boot_trace("FIRST_FRAME_PRESENTED");
     std::string storage_error;
@@ -837,39 +1173,102 @@ int main(int, char**) {
     if(storage_ok){
         state.cache_ok=ensure_private_directory(kCoverDirectory,storage_error);
         load_config(view);load_initial_catalog(state);restore_activity(state);boot_trace("STORAGE_READY");
-        load_covers(&state,state.items,false,false);
-        if(!catalog_url.empty())start_job(state,JobRefresh,0);
+        if(!catalog_url.empty())state.refresh_pending=true;
     }else{state.status="Storage disabled: "+storage_error;boot_trace("STORAGE_FAILED",storage_error.c_str());}
+    store::PadInput pad_input;
+    bool using_native=false,guard_select=false;
+    uint32_t enqueued_at=SDL_GetTicks();
+    uint32_t last_navigation=SDL_GetTicks(),last_render=last_navigation,last_cover_schedule=last_navigation-40;
+    uint64_t last_image_revision=0;
+    std::string last_status;
+    uint32_t last_pad_retry=last_navigation;
     for(;;){
+        std::vector<store::Input> inputs;
         SDL_Event event;
-        while(SDL_PollEvent(&event)){
-            store::Input input=store::Back;bool has=false;
-            if(event.type==SDL_QUIT){input=store::Back;has=true;}
-            else if(event.type==SDL_KEYDOWN){has=true;switch(event.key.keysym.sym){
-                case SDLK_UP:input=store::Up;break;case SDLK_DOWN:input=store::Down;break;
-                case SDLK_LEFT:input=store::Left;break;case SDLK_RIGHT:input=store::Right;break;
-                case SDLK_RETURN:input=store::Select;break;case SDLK_ESCAPE:input=store::Back;break;
-                case SDLK_q:input=store::PreviousTab;break;case SDLK_e:input=store::NextTab;break;
-                case SDLK_s:input=store::Square;break;case SDLK_r:input=store::Triangle;break;
-                default:has=false;break;}}
-            else if(event.type==SDL_JOYHATMOTION){auto h=event.jhat.value;has=true;
-                if(h&SDL_HAT_UP)input=store::Up;else if(h&SDL_HAT_DOWN)input=store::Down;
-                else if(h&SDL_HAT_LEFT)input=store::Left;else if(h&SDL_HAT_RIGHT)input=store::Right;else has=false;}
-            else if(event.type==SDL_JOYBUTTONDOWN){has=true;switch(event.jbutton.button){
-                case 0:input=store::Select;break;case 1:input=store::Back;break;case 2:input=store::Square;break;case 3:input=store::Triangle;break;
-                case 4:input=store::PreviousTab;break;case 5:input=store::NextTab;break;
-                default:has=false;break;}}
-            if(!has)continue;
+        bool quit=false;
+        while(SDL_PollEvent(&event))if(event.type==SDL_QUIT)quit=true;
+        const uint32_t tick=SDL_GetTicks();
+        OrbisPadData data={};
+        const int32_t pad_result=pad>=0?scePadReadState(pad,&data):-1;
+        const bool native=pad_result==0&&data.connected;
+        if(!native&&!joystick&&uint32_t(tick-last_pad_retry)>=1000){
+            last_pad_retry=tick;
+            if(pad_result<0&&sceUserServiceGetInitialUser(&user_id)==0&&user_id>=0){
+                const int32_t opened=scePadOpen(user_id,0,0,nullptr);
+                if(opened>=0)pad=opened;
+            }
+            if(pad<0&&SDL_NumJoysticks()>0)joystick=SDL_JoystickOpen(0);
+        }
+        if(native!=using_native){using_native=native;pad_input.reset();}
+        uint32_t buttons=0;int x=0,y=0;
+        if(native){
+            buttons=data.buttons;
+            x=(int(data.leftStick.x)-128)*256;
+            y=(int(data.leftStick.y)-128)*256;
+        }else if(joystick){
+            // A single fallback snapshot, never mixed with SDL key/button events.
+            const uint32_t map[]={0x4000,0x2000,0x8000,0x1000,0x400,0x800,0x100,0x200};
+            for(int i=0;i<8;++i)if(SDL_JoystickGetButton(joystick,i))buttons|=map[i];
+            buttons|=uint32_t(SDL_JoystickGetHat(joystick,0)&15)<<4;
+            x=SDL_JoystickGetAxis(joystick,0);y=SDL_JoystickGetAxis(joystick,1);
+        }else pad_input.reset();
+        store::Input input_sample=store::Back;
+        if(quit)inputs.push_back(store::Back);
+        else if(pad_input.poll(buttons,x,y,tick,input_sample)){
+            if(!guard_select||input_sample!=store::Select||uint32_t(tick-enqueued_at)>=300)
+                inputs.push_back(input_sample);
+        }
+        if(guard_select&&uint32_t(tick-enqueued_at)>=300)guard_select=false;
+        bool dirty=!inputs.empty();
+        if(dirty)last_navigation=SDL_GetTicks();
+        for(const auto input:inputs){
             pthread_mutex_lock(&state.mutex);
             auto action=view.input(input,frame(state));
+            if(input==store::Triangle&&view.dialog==store::NoDialog&&state.background_cover&&
+               (view.screen==store::Home||view.screen==store::News)){
+                action=store::Refresh;
+            }
             pthread_mutex_unlock(&state.mutex);
-            if(action==store::Refresh&&storage_ok)start_job(state,JobRefresh,0,true);
-            if(action==store::Install&&storage_ok&&!view.detail.pkg_url.empty()){
+            if(view.dialog!=store::NoDialog||action==store::DeleteCompleted){
+                guard_select=true;enqueued_at=SDL_GetTicks();
+            }
+            if(action==store::DeleteCompleted&&storage_ok){
                 pthread_mutex_lock(&state.mutex);
-                if(!state.exit_for_update&&state.active.title_id!=store::kStoreTitleId&&store::append_queue(state.pending,view.detail,state.active.title_id)){
-                    // Keep the self-update last: it requires the app to close.
-                    std::stable_partition(state.pending.begin(),state.pending.end(),[](const CatalogItem& i){return i.title_id!=store::kStoreTitleId;});
-                    if(!state.job_running)state.status="ADDED TO QUEUE";
+                if(state.requested_delete.title_id.empty()&&!state.deleting){
+                    state.requested_delete=view.chosen_pkg;
+                    if(!state.job_running)state.status="PKG DELETING";
+                }
+                pthread_mutex_unlock(&state.mutex);
+            }
+            if(action==store::RefreshStats&&storage_ok&&official_catalog()){
+                pthread_mutex_lock(&state.mutex);
+                if(input==store::Triangle||!state.last_stats_sync||uint32_t(tick-state.last_stats_sync)>=5000)
+                    state.stats_pending=true;
+                pthread_mutex_unlock(&state.mutex);
+            }
+            if(action==store::RescanCompleted&&storage_ok){
+                pthread_mutex_lock(&state.mutex);state.completed_pending=true;pthread_mutex_unlock(&state.mutex);
+            }
+            if(action==store::Refresh&&storage_ok){
+                pthread_mutex_lock(&state.mutex);
+                state.manual_refresh_pending=true;
+                pthread_mutex_unlock(&state.mutex);
+            }
+            const bool add_download=action==store::DownloadOnly;
+            if(add_download||action==store::ResumeQueued){
+                guard_select=true;enqueued_at=SDL_GetTicks();
+            }
+            if(add_download&&!storage_ok){
+                set_status(&state,"STORAGE UNAVAILABLE",false);
+            }
+            if(add_download&&storage_ok&&!view.detail.pkg_url.empty()){
+                pthread_mutex_lock(&state.mutex);
+                if(store::append_queue(state.pending,view.detail,state.active.title_id)){
+                    state.paused.erase(view.detail.title_id);
+                    state.failed.erase(view.detail.title_id);
+                    for(size_t i=0;i<state.pending.size();++i)
+                        if(state.pending[i].title_id==view.detail.title_id)view.queue_row=int(i)+(state.active.pkg_url.empty()?0:1);
+                    if(!state.job_running||state.background_cover)state.status="ADDED TO QUEUE";
                     persist_locked(state);
                 }
                 pthread_mutex_unlock(&state.mutex);
@@ -883,7 +1282,7 @@ int main(int, char**) {
                 pthread_mutex_lock(&state.mutex);
                 for(auto it=state.pending.begin();it!=state.pending.end();++it)if(it->title_id==view.remove_title){
                     remove(partial_file(*it).c_str());store::add_history(state.activity,*it,"canceled",history_time());
-                    state.paused.erase(it->title_id);state.pending.erase(it);persist_locked(state);break;
+                    state.paused.erase(it->title_id);state.failed.erase(it->title_id);state.pending.erase(it);persist_locked(state);break;
                 }
                 pthread_mutex_unlock(&state.mutex);
             }
@@ -892,10 +1291,11 @@ int main(int, char**) {
                 if(state.cancelable){state.pause_requested=true;persist_locked(state);}
                 pthread_mutex_unlock(&state.mutex);
             }
-            if(action==store::ToggleQueuedPause){
+            if(action==store::ToggleQueuedPause||action==store::ResumeQueued){
                 pthread_mutex_lock(&state.mutex);
                 if(store::contains_title(state.pending,view.remove_title)){
-                    if(state.paused.count(view.remove_title))state.paused.erase(view.remove_title);
+                    state.failed.erase(view.remove_title);
+                    if(action==store::ResumeQueued||state.paused.count(view.remove_title))state.paused.erase(view.remove_title);
                     else state.paused.insert(view.remove_title);
                     persist_locked(state);
                 }
@@ -910,36 +1310,86 @@ int main(int, char**) {
                 std::string error;atomic_save(kAnalyticsFile,state.analytics?"1":"0",error);persist_locked(state);
                 pthread_mutex_unlock(&state.mutex);
             }
-            if(action==store::CloseForUpdate){
-                pthread_mutex_lock(&state.mutex);bool ready=state.exit_for_update&&!state.job_running;pthread_mutex_unlock(&state.mutex);
-                if(ready){const int32_t result=sceSystemServiceLoadExec("exit",0);set_status(&state,"System exit request returned",false,result);}
-            }
             if(action==store::SaveLanguage&&storage_ok)save_language(view.language);
             if(action==store::Exit){
-                pthread_mutex_lock(&state.mutex);persist_locked(state);pthread_mutex_unlock(&state.mutex);
+                pthread_mutex_lock(&state.mutex);
+                const bool can_exit=!state.job_running;
+                if(can_exit)persist_locked(state);
+                pthread_mutex_unlock(&state.mutex);
+                if(!can_exit)continue;
+                flush_activity(state);
                 const int32_t result=sceSystemServiceLoadExec("exit",0);
                 set_status(&state,"System exit request returned",false,result);
             }
         }
-        // Single worker, FIFO downloads; do not start a new job while an update needs the store to close.
-        CatalogItem next;bool have_next=false;
+        // User-confirmed deletions share the worker with scans and downloads.
+        bool check_completed=false,erase=false,stats=false;
+        CatalogItem next,cover_item;bool have_next=false,have_cover=false,scan=false,refresh=false,manual_refresh=false,force=false;
         pthread_mutex_lock(&state.mutex);
-        if(!state.job_running&&!state.exit_for_update&&!state.pending.empty()){
-            for(auto it=state.pending.begin();it!=state.pending.end();++it)if(!state.paused.count(it->title_id)){
-                next=*it;state.pending.erase(it);have_next=true;break;
+        if(present_completion(state,view)){dirty=true;guard_select=true;enqueued_at=SDL_GetTicks();}
+        if(storage_ok&&!state.job_running){
+            if(!state.requested_delete.title_id.empty()){
+                next=state.requested_delete;state.requested_delete=CatalogItem();erase=true;
+            }
+            else if(state.refresh_pending||state.manual_refresh_pending){manual_refresh=state.manual_refresh_pending;state.refresh_pending=false;state.manual_refresh_pending=false;refresh=true;}
+            else if(state.completed_pending){state.completed_pending=false;check_completed=true;}
+            else {
+                for(auto it=state.pending.begin();it!=state.pending.end();++it)if(!state.paused.count(it->title_id)){
+                    next=*it;have_next=true;break;
+                }
+                if(!have_next&&state.stats_pending)stats=true;
+                else if(!have_next&&(dirty||uint32_t(SDL_GetTicks()-last_cover_schedule)>=40)){
+                    last_cover_schedule=SDL_GetTicks();
+                    const auto current=frame(state);
+                    const auto visible=store::visible_covers(view,current);
+                    // Touch all visible cached images first, so prefetch cannot evict them.
+                    for(const auto& item:visible)if(state.images.count(item.cover_url))touch_cover(state,item.cover_url);
+                    auto select_cover=[&](const std::vector<CatalogItem>& page){
+                        for(const auto& item:page){
+                            const auto& url=item.cover_url;
+                            if(url.empty()||state.attempted_covers.count(url))continue;
+                            if(state.images.count(url)&&!state.force_covers.count(url))continue;
+                            cover_item=item;have_cover=true;state.attempted_covers.insert(url);
+                            force=state.force_covers.erase(url)!=0;break;
+                        }
+                    };
+                    select_cover(visible);
+                    if(!have_cover&&state.scan_pending){scan=true;state.scan_pending=false;}
+                    // Preload only the next page, after the visible page and
+                    // essential work. Wait for navigation to settle before starting.
+                    if(!have_cover&&!scan&&uint32_t(SDL_GetTicks()-last_navigation)>=250){
+                        const auto adjacent=store::visible_covers(view,current,1);
+                        select_cover(adjacent);
+                    }
+                }
             }
         }
         pthread_mutex_unlock(&state.mutex);
-        if(have_next)start_job(state,JobInstall,&next);
+        if(erase)start_job(state,JobDelete,&next);
+        else if(check_completed)start_job(state,JobCompleted,0);
+        else if(refresh)start_job(state,JobRefresh,0,manual_refresh);
+        else if(have_next)start_job(state,JobDownload,&next);
+        else if(stats)start_job(state,JobStats,0);
+        else if(have_cover)start_job(state,JobCovers,&cover_item,force);
+        else if(scan)start_job(state,JobScan,0);
         pthread_mutex_lock(&state.mutex);
-        if(!state.job_running&&!state.exit_for_update&&state.pending.empty()&&view.screen==store::Home&&
-            !state.self_update.pkg_url.empty()&&view.offered_update!=state.self_update.version){
-            view.offered_update=state.self_update.version;view.detail=state.self_update;
-            view.detail_origin=store::Home;view.screen=store::Detail;view.confirm=true;
-        }
-        ui.render(view,frame(state),state.images);
-        pthread_mutex_unlock(&state.mutex);
-        SDL_UpdateWindowSurface(window);
-        SDL_Delay(33);
+        // The large SDL software surface is expensive to redraw. Poll the pad
+        // quickly and redraw immediately for input or new artwork, while static
+        // screens only need occasional progress/status updates.
+        const uint32_t now=SDL_GetTicks();
+        const uint32_t redraw_ms=state.job_running&&!state.background_cover?100:500;
+        if(dirty||last_image_revision!=state.image_revision||last_status!=state.status||uint32_t(now-last_render)>=redraw_ms){
+            last_status=state.status;
+            auto current_frame=frame(state);auto current_images=state.images;
+            last_image_revision=state.image_revision;
+            pthread_mutex_unlock(&state.mutex);
+            ui.render(view,current_frame,current_images);
+            const auto texture_error=ui.take_render_error();
+            if(!texture_error.empty())boot_trace("COVER_TEXTURE_FAILED",texture_error.c_str());
+            SDL_RenderPresent(renderer);
+            SDL_UpdateWindowSurface(window);
+            last_render=SDL_GetTicks();
+        }else pthread_mutex_unlock(&state.mutex);
+        SDL_Delay(4);
     }
 }
