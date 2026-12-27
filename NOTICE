@@ -16,3 +16,10 @@ Builds use the OpenOrbis PS4 Toolchain and its LibOrbisPkg packaging tools. Thos
 QR Code generator library by Project Nayuki: MIT license (see src/qrcodegen.hpp and src/qrcodegen.cpp).
 stb_image by Sean Barrett and contributors: public domain or MIT (see license at the end of src/stb_image.h).
 Rasterized DejaVu Sans font: see LICENSES/DejaVu-font.txt.
+
+TurboDL — Copyright (c) 2026 regalstreak. MIT license, reproduced in
+LICENSES/TurboDL-MIT.txt. Download transport based on src/dl.c from
+https://github.com/regalstreak/turbodl/tree/1a9975d9b7b756a7e5914fed91c72bcb653bfc1e
+The PSXPloits port uses bounded worker buffers, ordered partial-file writes,
+the existing TLS client and local package verification. Users install packages manually.
+See docs/TurboDL.md for the integration and differences from upstream.
