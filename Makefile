@@ -1,6 +1,6 @@
 # PSXPloits Store - OpenOrbis PS4 package build
 TITLE       := PSXPloits Store
-VERSION     := 01.28
+VERSION     := 01.29
 TITLE_ID    := PSXP00001
 CONTENT_ID  := IV0000-PSXP00001_00-PSXPLOITSSTORE01
 OUTPUT_PKG  := PSXPloits-Store-v$(VERSION).pkg
@@ -35,7 +35,8 @@ CXXFLAGS := $(CFLAGS) -std=c++11 -DPSXP_VERSION=\"$(VERSION)\" -MMD -MP -isystem
 LDFLAGS  := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
             -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
 
-CPPFILES := $(wildcard $(PROJDIR)/*.cpp)
+# Older repository checkouts may still contain the retired native installer.
+CPPFILES := $(filter-out $(PROJDIR)/pkg_installer.cpp,$(wildcard $(PROJDIR)/*.cpp))
 OBJS     := $(patsubst $(PROJDIR)/%.cpp,$(INTDIR)/%.o,$(CPPFILES))
 DEPS     := $(OBJS:.o=.d)
 PACKAGE_ASSETS := catalog.json assets/cacert.pem assets/font.bmp assets/store-url.txt assets/brand.png assets/TurboDL-MIT.txt
@@ -58,7 +59,8 @@ validate:
 
 validate-maintained: validate
 
-host-tests: $(HOST_TEST) $(INTDIR)/store-tests $(INTDIR)/runtime-tests $(INTDIR)/activity-tests $(INTDIR)/cover-tests $(INTDIR)/download-tests
+host-tests: $(INTDIR)/video-tests $(HOST_TEST) $(INTDIR)/store-tests $(INTDIR)/runtime-tests $(INTDIR)/activity-tests $(INTDIR)/cover-tests $(INTDIR)/download-tests
+	$(INTDIR)/video-tests
 	$(HOST_TEST)
 	$(INTDIR)/store-tests
 	$(INTDIR)/runtime-tests
@@ -67,6 +69,9 @@ host-tests: $(HOST_TEST) $(INTDIR)/store-tests $(INTDIR)/runtime-tests $(INTDIR)
 	$(INTDIR)/download-tests
 	bash tests/probar-descargas.sh
 	python3 -m unittest discover -s tests -p 'test_*.py'
+
+$(INTDIR)/video-tests: tests/video_tests.cpp tests/mock/SDL2/SDL.h src/store_video.hpp | $(INTDIR)
+	$(HOST_CXX) -std=c++11 -Wall -Wextra -Werror -Itests/mock -Isrc -o $@ tests/video_tests.cpp
 
 $(HOST_TEST): $(HOST_TEST_SOURCES) src/file_length.hpp src/catalog.hpp src/mini_json.hpp src/package_verify.hpp \
               src/sha256.hpp src/pem_bundle.hpp src/embedded_ca_bundle.hpp | $(INTDIR)

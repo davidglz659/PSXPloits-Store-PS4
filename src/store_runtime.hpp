@@ -6,7 +6,7 @@
 namespace store {
 const char kStoreTitleId[] = "PSXP00001";
 #ifndef PSXP_VERSION
-#define PSXP_VERSION "01.28"
+#define PSXP_VERSION "01.29"
 #endif
 const char kStoreVersion[] = PSXP_VERSION;
 struct Installed {

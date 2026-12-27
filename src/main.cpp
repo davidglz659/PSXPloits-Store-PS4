@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "network_module.hpp"
 #include "store_ui.hpp"
+#include "store_video.hpp"
 #include "navigation.hpp"
 #include "store_catalog.hpp"
 #include "store_runtime.hpp"
@@ -39,8 +40,6 @@ namespace {
 
 using fpkgi::CatalogItem;
 
-const int kWidth = 1920;
-const int kHeight = 1080;
 const char* kCatalogUrlFile = "/app0/assets/store-url.txt";
 const char* kLangFile = "/data/PSXPloitsStore/language";
 // Production fallback, even if a mounted configuration file cannot be read.
@@ -1102,7 +1101,7 @@ int main(int, char**) {
     setvbuf(stdout, 0, _IONBF, 0);
     umask(0077);
     boot_trace("ENTRY", store::kStoreVersion);
-    boot_trace("DOWNLOAD_PROFILE","01.28 /data/pkg manual installation");
+    boot_trace("DOWNLOAD_PROFILE",PSXP_VERSION " /data/pkg manual installation");
     const OrbisSysModuleInternal services[]={ORBIS_SYSMODULE_INTERNAL_SYSCORE,
         ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE,ORBIS_SYSMODULE_INTERNAL_USER_SERVICE,
         ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT,ORBIS_SYSMODULE_INTERNAL_PAD,
@@ -1117,8 +1116,7 @@ int main(int, char**) {
     }
     boot_trace("SDL_INITIALIZED");
 
-    SDL_Window* window = SDL_CreateWindow("PSXPloits Store", SDL_WINDOWPOS_UNDEFINED,
-                                          SDL_WINDOWPOS_UNDEFINED, kWidth, kHeight, 0);
+    SDL_Window* window = store::video::create_window(boot_trace);
     if (!window) {
         boot_trace("SDL_WINDOW_FAILED", SDL_GetError());
         SDL_Quit();
@@ -1138,6 +1136,13 @@ int main(int, char**) {
         SDL_Quit();
         return 4;
     }
+    if (!store::video::configure(window, surface, renderer, boot_trace)) {
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 6;
+    }
+    store::video::Presenter presenter;
     boot_trace("SDL_RENDERER_READY");
 
     const int32_t user_init=sceUserServiceInitialize(nullptr);
@@ -1165,9 +1170,7 @@ int main(int, char**) {
     store::UI ui(renderer,"/app0/assets/font.bmp");
     state.items=store::demo();
     ui.render(view,frame(state),state.images);
-    SDL_RenderPresent(renderer);
-    SDL_UpdateWindowSurface(window);
-    boot_trace("FIRST_FRAME_PRESENTED");
+    presenter.present(window, renderer, boot_trace);
     std::string storage_error;
     bool storage_ok=ensure_directories(storage_error);
     if(storage_ok){
@@ -1386,8 +1389,7 @@ int main(int, char**) {
             ui.render(view,current_frame,current_images);
             const auto texture_error=ui.take_render_error();
             if(!texture_error.empty())boot_trace("COVER_TEXTURE_FAILED",texture_error.c_str());
-            SDL_RenderPresent(renderer);
-            SDL_UpdateWindowSurface(window);
+            presenter.present(window, renderer, boot_trace);
             last_render=SDL_GetTicks();
         }else pthread_mutex_unlock(&state.mutex);
         SDL_Delay(4);

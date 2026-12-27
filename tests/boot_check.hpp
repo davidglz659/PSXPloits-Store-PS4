@@ -15,9 +15,18 @@ extern "C" {
 int SDL_Init(Uint32){return 0;}
 void SDL_Quit(){}
 const char* SDL_GetError(){return "";}
-SDL_Window* SDL_CreateWindow(const char*,int,int,int,int,Uint32){return reinterpret_cast<SDL_Window*>(1);}
+static int boot_w(){return boot_offline?3840:1280;}
+static int boot_h(){return boot_offline?2160:720;}
+int SDL_GetCurrentDisplayMode(int i,SDL_DisplayMode* m){assert(i==0);m->w=boot_w();m->h=boot_h();return 0;}
+int SDL_GetDesktopDisplayMode(int,SDL_DisplayMode*){assert(false);return -1;}
+void SDL_GetWindowPosition(SDL_Window*,int* x,int* y){*x=0;*y=0;}
+int SDL_RenderSetLogicalSize(SDL_Renderer*,int w,int h){assert(w==1920&&h==1080);return 0;}
+SDL_Window* SDL_CreateWindow(const char*,int x,int y,int w,int h,Uint32){
+    assert(x==0&&y==0&&w==boot_w()&&h==boot_h());
+    return reinterpret_cast<SDL_Window*>(1);
+}
 void SDL_DestroyWindow(SDL_Window*){}
-SDL_Surface* SDL_GetWindowSurface(SDL_Window*){static SDL_Surface surface{};return &surface;}
+SDL_Surface* SDL_GetWindowSurface(SDL_Window*){static SDL_Surface surface{};surface.w=boot_w();surface.h=boot_h();return &surface;}
 SDL_Renderer* SDL_CreateSoftwareRenderer(SDL_Surface*){return reinterpret_cast<SDL_Renderer*>(1);}
 void SDL_DestroyRenderer(SDL_Renderer*){}
 void SDL_RenderPresent(SDL_Renderer*){}
@@ -84,6 +93,9 @@ static void run_boot_check(bool offline){
     assert(!downloads);
     std::ifstream log(kBootLogPaths[0]);
     const std::string text((std::istreambuf_iterator<char>(log)),std::istreambuf_iterator<char>());
+    assert(text.find(offline?"VIDEO_MODE - current 3840x2160":"VIDEO_MODE - current 1280x720")!=std::string::npos);
+    assert(text.find("origin=0,0 logical=1920x1080")!=std::string::npos);
+    assert(text.find("FIRST_FRAME_PRESENTED")<text.find("STORAGE_READY"));
     assert(text.find("COMPLETED_COUNT")!=std::string::npos);
     assert(text.find("PACKAGE_BEGIN")==std::string::npos);
     std::cout<<"Simulated startup test passed: boot without USB "<<(offline?"offline":"online")<<std::endl;

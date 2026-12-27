@@ -41,7 +41,12 @@ void SDL_RenderPresent(SDL_Renderer*);
 #define SDL_LoadBMP(file) SDL_LoadBMP_RW(SDL_RWFromFile(file,"rb"),1)
 #define SDL_SaveBMP(surface,file) SDL_SaveBMP_RW(surface,SDL_RWFromFile(file,"wb"),1)
 struct SDL_Window; struct SDL_Joystick;
-enum {SDL_INIT_VIDEO=1,SDL_INIT_JOYSTICK=2,SDL_WINDOWPOS_UNDEFINED=0,SDL_QUIT=1,SDL_KEYDOWN=2,SDL_JOYHATMOTION=3,SDL_JOYBUTTONDOWN=4,SDL_HAT_UP=1,SDL_HAT_DOWN=2,SDL_HAT_LEFT=4,SDL_HAT_RIGHT=8,SDLK_UP=30,SDLK_DOWN,SDLK_LEFT,SDLK_RIGHT,SDLK_RETURN,SDLK_ESCAPE,SDLK_q,SDLK_e,SDLK_s,SDLK_r};
+struct SDL_DisplayMode { Uint32 format; int w,h,refresh_rate; void* driverdata; };
+extern "C" int SDL_GetCurrentDisplayMode(int,SDL_DisplayMode*);
+extern "C" int SDL_GetDesktopDisplayMode(int,SDL_DisplayMode*);
+extern "C" void SDL_GetWindowPosition(SDL_Window*,int*,int*);
+extern "C" int SDL_RenderSetLogicalSize(SDL_Renderer*,int,int);
+enum {SDL_INIT_VIDEO=1,SDL_INIT_JOYSTICK=2,SDL_WINDOWPOS_UNDEFINED=0x1FFF0000,SDL_QUIT=1,SDL_KEYDOWN=2,SDL_JOYHATMOTION=3,SDL_JOYBUTTONDOWN=4,SDL_HAT_UP=1,SDL_HAT_DOWN=2,SDL_HAT_LEFT=4,SDL_HAT_RIGHT=8,SDLK_UP=30,SDLK_DOWN,SDLK_LEFT,SDLK_RIGHT,SDLK_RETURN,SDLK_ESCAPE,SDLK_q,SDLK_e,SDLK_s,SDLK_r};
 struct SDL_Event{int type;struct{struct{int sym;} keysym;}key;struct{int value;}jhat;struct{int button;}jbutton;};
 extern "C" {
 Uint32 SDL_GetTicks();
